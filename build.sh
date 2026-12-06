@@ -1,0 +1,1 @@
+gcc -fdiagnostics-color=always -g ./uri.c -I./ -o http1.1
