@@ -45,6 +45,7 @@ The following are two example URIs and their component parts:
 #ifndef _URI_H_
 #define _URI_H_
 
+#include "bytes.h"
 #include "slice.h"
 
 enum URIParseError
@@ -56,7 +57,8 @@ enum URIParseError
     URI_PARSE_ERR_PORT,
     URI_PARSE_ERR_PATH,
     URI_PARSE_ERR_QUERY,
-    URI_PARSE_ERR_FRAGMENT
+    URI_PARSE_ERR_FRAGMENT,
+    URI_PARSE_ERR_ALLOC
 };
 
 /* authority = [ userinfo "@" ] host [ ":" port ] */
@@ -85,5 +87,20 @@ struct URI
 
 /* Parses an absolute URI (RFC 3986 section 3). uri is only written on URI_PARSE_OK. */
 enum URIParseError uri_parse(struct Slice text, struct URI* uri);
+
+/* Parses a URI-reference (section 4.1): an absolute URI or a relative reference.
+   A relative reference has an empty scheme. */
+enum URIParseError uri_parse_reference(struct Slice text, struct URI* uri);
+
+/*
+   Resolves ref against an absolute base (section 5.2, strict) and appends the
+   result's text to out. target points into out, so it's valid until out is
+   written to again or destructed.
+*/
+enum URIParseError uri_resolve(
+    const struct URI* base,
+    const struct URI* ref,
+    struct Bytes* out,
+    struct URI* target);
 
 #endif

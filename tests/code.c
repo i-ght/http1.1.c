@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "http1.1.h"
+#include "socket.h"
 #include "uri.h"
 #include "vec.h"
 
@@ -123,6 +124,64 @@ static void test_uri(void)
    test_invalid("http://a/%4", URI_PARSE_ERR_PATH);
    test_invalid("http://a/?q^", URI_PARSE_ERR_QUERY);
    test_invalid("http://a/#f#g", URI_PARSE_ERR_FRAGMENT);
+
+   /* URI-reference: relative forms parse with an empty scheme. */
+   struct URI ref;
+   assert(uri_parse_reference(slice_construct0(""), &ref) == URI_PARSE_OK && ref.scheme.length == 0);
+   assert(uri_parse_reference(slice_construct0("//g/x"), &ref) == URI_PARSE_OK);
+   assert(ref.authority.some && slice_equal_cstr(ref.authority.value.host, "g") && slice_equal_cstr(ref.path, "/x"));
+   assert(uri_parse_reference(slice_construct0("../a/b?q#f"), &ref) == URI_PARSE_OK);
+   assert(slice_equal_cstr(ref.path, "../a/b") && slice_equal_cstr(ref.query.value, "q"));
+   assert(uri_parse_reference(slice_construct0("a/b:c"), &ref) == URI_PARSE_OK);
+   assert(uri_parse_reference(slice_construct0(":a"), &ref) == URI_PARSE_ERR_PATH);
+   assert(uri_parse_reference(slice_construct0("1a:b"), &ref) == URI_PARSE_ERR_SCHEME);
+   assert(uri_parse(slice_construct0("/relative"), &ref) == URI_PARSE_ERR_SCHEME);
+
+   /* RFC 3986 5.4: reference resolution examples. */
+   struct URI base;
+   assert(uri_parse(slice_construct0("http://a/b/c/d;p?q"), &base) == URI_PARSE_OK);
+   const char* const examples[][2] = {
+      {"g:h", "g:h"}, {"g", "http://a/b/c/g"}, {"./g", "http://a/b/c/g"},
+      {"g/", "http://a/b/c/g/"}, {"/g", "http://a/g"}, {"//g", "http://g"},
+      {"?y", "http://a/b/c/d;p?y"}, {"g?y", "http://a/b/c/g?y"}, {"#s", "http://a/b/c/d;p?q#s"},
+      {"g#s", "http://a/b/c/g#s"}, {"g?y#s", "http://a/b/c/g?y#s"}, {";x", "http://a/b/c/;x"},
+      {"g;x", "http://a/b/c/g;x"}, {"g;x?y#s", "http://a/b/c/g;x?y#s"}, {"", "http://a/b/c/d;p?q"},
+      {".", "http://a/b/c/"}, {"./", "http://a/b/c/"}, {"..", "http://a/b/"},
+      {"../", "http://a/b/"}, {"../g", "http://a/b/g"}, {"../..", "http://a/"},
+      {"../../", "http://a/"}, {"../../g", "http://a/g"},
+      /* 5.4.2 abnormal */
+      {"../../../g", "http://a/g"}, {"../../../../g", "http://a/g"}, {"/./g", "http://a/g"},
+      {"/../g", "http://a/g"}, {"g.", "http://a/b/c/g."}, {".g", "http://a/b/c/.g"},
+      {"g..", "http://a/b/c/g.."}, {"..g", "http://a/b/c/..g"}, {"./../g", "http://a/b/g"},
+      {"./g/.", "http://a/b/c/g/"}, {"g/./h", "http://a/b/c/g/h"}, {"g/../h", "http://a/b/c/h"},
+      {"g;x=1/./y", "http://a/b/c/g;x=1/y"}, {"g;x=1/../y", "http://a/b/c/y"},
+      {"g?y/./x", "http://a/b/c/g?y/./x"}, {"g?y/../x", "http://a/b/c/g?y/../x"},
+      {"g#s/./x", "http://a/b/c/g#s/./x"}, {"g#s/../x", "http://a/b/c/g#s/../x"},
+      {"http:g", "http:g"},
+   };
+   struct Bytes text = Bytes_construct(heap_allocator);
+   for (size_t i = 0; i < sizeof examples / sizeof examples[0]; i++)
+   {
+      struct URI target;
+      text.writ = 0;
+      assert(uri_parse_reference(slice_construct0(examples[i][0]), &ref) == URI_PARSE_OK);
+      assert(uri_resolve(&base, &ref, &text, &target) == URI_PARSE_OK);
+      if (!slice_equal_cstr(slice_construct(text.slice.data, text.writ), examples[i][1]))
+      {
+         fprintf(stderr, "resolve %s: got %.*s\n", examples[i][0], (int)text.writ, text.slice.data);
+         assert(false);
+      }
+   }
+
+   /* Empty base path with authority: merge adds "/". Port survives. */
+   assert(uri_parse(slice_construct0("http://h:8080"), &base) == URI_PARSE_OK);
+   assert(uri_parse_reference(slice_construct0("x"), &ref) == URI_PARSE_OK);
+   struct URI target;
+   text.writ = 0;
+   assert(uri_resolve(&base, &ref, &text, &target) == URI_PARSE_OK);
+   assert(slice_equal_cstr(slice_construct(text.slice.data, text.writ), "http://h:8080/x"));
+   assert(target.authority.value.port.value == 8080 && slice_equal_cstr(target.path, "/x"));
+   Bytes_destruct(&text);
 
 }
 
@@ -243,12 +302,19 @@ static void test_status_line(void)
    }
 }
 
+/* One request/response on its own connection. Both may contain %u = the server's port. */
+struct Exchange
+{
+   const char* expected_fmt;
+   const char* response_fmt; /* NULL: say nothing, so the client times out */
+};
+
 /*
-   Forks a loopback server that accepts one connection, checks the request
-   equals expected_fmt (with %u = port), then sends response (one byte at a
-   time if trickle) and closes. Exits 0 iff the request matched.
+   Forks a loopback server that accepts one connection per exchange, checks
+   each request, sends the response (one byte at a time if trickle) and
+   closes. Exits 0 iff every request matched.
 */
-static pid_t serve(const char* expected_fmt, const char* response, bool trickle, unsigned* port)
+static pid_t serve_many(const struct Exchange* exchanges, const size_t count, const bool trickle, unsigned* port)
 {
    const int listener = socket(AF_INET, SOCK_STREAM, 0);
    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -258,13 +324,24 @@ static pid_t serve(const char* expected_fmt, const char* response, bool trickle,
    assert(getsockname(listener, (struct sockaddr*)&addr, &len) == 0);
    *port = ntohs(addr.sin_port);
 
-   char expected[1024];
-   snprintf(expected, sizeof expected, expected_fmt, *port);
-
    const pid_t pid = fork();
    assert(pid >= 0);
-   if (pid == 0)
+   if (pid != 0)
    {
+      close(listener);
+      return pid;
+   }
+
+   int mismatches = 0;
+   for (size_t e = 0; e < count; e++)
+   {
+      char expected[1024], response[1024];
+      snprintf(expected, sizeof expected, exchanges[e].expected_fmt, *port);
+      if (exchanges[e].response_fmt != NULL)
+      {
+         snprintf(response, sizeof response, exchanges[e].response_fmt, *port);
+      }
+
       const int fd = accept(listener, NULL, NULL);
       char request[4096];
       size_t n = 0;
@@ -277,7 +354,18 @@ static pid_t serve(const char* expected_fmt, const char* response, bool trickle,
          n++;
       }
       request[n] = '\0';
+      if (strcmp(request, expected) != 0)
+      {
+         fprintf(stderr, "server: expected\n%s\ngot\n%s\n", expected, request);
+         mismatches++;
+      }
 
+      if (exchanges[e].response_fmt == NULL)
+      {
+         sleep(1);
+         close(fd);
+         continue;
+      }
       const int one = 1;
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
       const size_t total = strlen(response);
@@ -295,10 +383,14 @@ static pid_t serve(const char* expected_fmt, const char* response, bool trickle,
          }
       }
       close(fd);
-      _exit(strcmp(request, expected) == 0 ? 0 : 1);
    }
-   close(listener);
-   return pid;
+   _exit(mismatches == 0 ? 0 : 1);
+}
+
+static pid_t serve(const char* expected_fmt, const char* response_fmt, const bool trickle, unsigned* port)
+{
+   const struct Exchange exchange = {expected_fmt, response_fmt};
+   return serve_many(&exchange, 1, trickle, port);
 }
 
 static void assert_served(const pid_t pid)
@@ -362,6 +454,110 @@ static void test_http_get(const struct Allocator allocator)
    assert_served(pid);
 }
 
+static enum HttpConnectionError get(const char* uri_fmt, const unsigned port, struct Vec headers,
+                                    const unsigned max_redirects, const bool auto_redirect, struct HttpResponse* res)
+{
+   char uri[128];
+   snprintf(uri, sizeof uri, uri_fmt, port);
+   struct HttpRequest req = http_req_construct_cstr("GET", uri, headers, 1000);
+   req.io_timeout = 1000;
+   req.max_redirects = max_redirects;
+   req.auto_redirect = auto_redirect;
+   return http_retrieve_response(&req, heap_allocator, res, NULL);
+}
+
+static void test_redirects(void)
+{
+   const struct Vec no_headers = Vec_construct(sizeof(struct HttpHeader), heap_allocator);
+   struct HttpResponse res;
+
+   /* Relative redirects on one server: 301 to an absolute path, then 303 to a relative path. */
+   {
+      const struct Exchange exchanges[] = {
+         {"GET /a/start HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 301 Moved Permanently\r\nLocation: /b/next?x=1\r\nContent-Length: 5\r\n\r\nmoved"},
+         {"GET /b/next?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 303 See Other\r\nLocation: ../c/./final\r\n\r\n"},
+         {"GET /c/final HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone"},
+      };
+      unsigned port;
+      const pid_t pid = serve_many(exchanges, 3, false, &port);
+      assert(get("http://127.0.0.1:%u/a/start", port, no_headers, 10, true, &res) == HTTP_CONNECT_OK);
+      assert(res.status.code == HTTP_STATUS_OK);
+      assert(Bytes_writ(&res.content) == 4 && memcmp(res.content.slice.data, "done", 4) == 0);
+      http_response_destruct(&res);
+      assert_served(pid);
+   }
+
+   /* Absolute redirect to another origin: Host is regenerated, Authorization and Cookie dropped. */
+   {
+      unsigned to;
+      const pid_t to_pid = serve(
+         "GET /landing HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false, &to);
+      char location[256];
+      snprintf(location, sizeof location,
+               "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/landing\r\nContent-Length: 0\r\n\r\n", to);
+      unsigned from;
+      const pid_t from_pid = serve(
+         "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Basic eDp5\r\nAccept: */*\r\n"
+         "Cookie: a=b\r\nConnection: close\r\n\r\n",
+         location, false, &from);
+
+      struct Vec headers = Vec_construct(sizeof(struct HttpHeader), heap_allocator);
+      const struct HttpHeader sent[] = {
+         {slice_construct0("Authorization"), slice_construct0("Basic eDp5")},
+         {slice_construct0("Accept"), slice_construct0("*/*")},
+         {slice_construct0("Cookie"), slice_construct0("a=b")},
+      };
+      for (size_t i = 0; i < 3; i++)
+      {
+         assert(Vec_push_back(&headers, &sent[i]) == OK);
+      }
+      assert(get("http://127.0.0.1:%u/", from, headers, 10, true, &res) == HTTP_CONNECT_OK);
+      assert(res.status.code == HTTP_STATUS_OK && Bytes_writ(&res.content) == 2);
+      http_response_destruct(&res);
+      Vec_destruct(&headers);
+      assert_served(from_pid);
+      assert_served(to_pid);
+   }
+
+   /* max_redirects = 1: the second redirect is an error. */
+   {
+      const struct Exchange exchanges[] = {
+         {"GET /1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 307 Temporary Redirect\r\nLocation: /2\r\nContent-Length: 0\r\n\r\n"},
+         {"GET /2 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 302 Found\r\nLocation: /3\r\nContent-Length: 0\r\n\r\n"},
+      };
+      unsigned port;
+      const pid_t pid = serve_many(exchanges, 2, false, &port);
+      assert(get("http://127.0.0.1:%u/1", port, no_headers, 1, true, &res) == HTTP_CONNECT_REDIRECT_LIMIT_ERR);
+      assert_served(pid);
+   }
+
+   /* Not followed: auto_redirect off, missing Location, or 300. */
+   const char* const unfollowed[][2] = {
+      {"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n", "off"},
+      {"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n", "on"},
+      {"HTTP/1.1 300 Multiple Choices\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n", "on"},
+   };
+   for (size_t i = 0; i < 3; i++)
+   {
+      unsigned port;
+      const pid_t pid = serve(PLAIN_REQUEST, unfollowed[i][0], false, &port);
+      const bool on = strcmp(unfollowed[i][1], "on") == 0;
+      assert(get("http://127.0.0.1:%u/", port, no_headers, 10, on, &res) == HTTP_CONNECT_OK);
+      assert(res.status.code / 100 == 3);
+      http_response_destruct(&res);
+      assert_served(pid);
+   }
+
+   /* Unparsable Location. */
+   test_http_violation("HTTP/1.1 302 Found\r\nLocation: http://[bad/\r\n\r\n", PROTOCOL_VIOLATION_INVALID_LOCATION);
+}
+
 static void test_http(void)
 {
    test_http_get(heap_allocator);
@@ -408,6 +604,21 @@ static void test_http(void)
    test_http_violation("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", PROTOCOL_VIOLATION_INVALID_CONTENT_LENGTH);
    test_http_violation("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING);
 
+   /* Server accepts but never answers. */
+   {
+      unsigned port;
+      const pid_t pid = serve(PLAIN_REQUEST, NULL, false, &port);
+      char uri[64];
+      snprintf(uri, sizeof uri, "http://127.0.0.1:%u/", port);
+      struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      req.io_timeout = 50;
+      struct HttpResponse res;
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_TIMEOUT_ERR);
+      assert_served(pid);
+   }
+
+   test_redirects();
+
    /* Not http://. */
    {
       const struct HttpRequest req = http_req_construct_cstr("GET", "https://example.com/", Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
@@ -432,8 +643,54 @@ static void test_http(void)
    }
 }
 
+static void test_socket(void)
+{
+   int fds[2];
+   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+   struct Socket reader = socket_from_fd(fds[0], 1000);
+   struct Socket writer = socket_from_fd(fds[1], 1000);
+   struct Bytes bytes = Bytes_construct(heap_allocator);
+   size_t length;
+
+   /* Delimiter split across sends; bytes past it stay buffered. */
+   assert(socket_send_all(&writer, slice_construct0("HTTP/1.1 200 OK\r\n\r")) == SOCKET_OK);
+   assert(socket_send_all(&writer, slice_construct0("\nbody5line\r\nrest")) == SOCKET_OK);
+   assert(socket_recv_until(&reader, &bytes, slice_construct0("\r\n\r\n"), 1024, &length) == SOCKET_OK);
+   assert(length == 19 && Bytes_writ(&bytes) == 19 && memcmp(bytes.slice.data, "HTTP/1.1 200 OK\r\n\r\n", 19) == 0);
+
+   assert(socket_recv_exact(&reader, &bytes, 5) == SOCKET_OK);
+   assert(Bytes_writ(&bytes) == 24 && memcmp(bytes.slice.data + 19, "body5", 5) == 0);
+
+   assert(socket_recv_until(&reader, &bytes, slice_construct0("\r\n"), 1024, &length) == SOCKET_OK);
+   assert(length == 6 && memcmp(bytes.slice.data + 24, "line\r\n", 6) == 0);
+
+   /* Nothing more yet: times out. */
+   reader.timeout_ms = 20;
+   assert(socket_recv_exact(&reader, &bytes, 5) == SOCKET_ERR_TIMEOUT);
+   assert(Bytes_writ(&bytes) == 34); /* "rest" arrived before the timeout */
+
+   /* Limit hit before the delimiter. */
+   assert(socket_send_all(&writer, slice_construct0("0123456789")) == SOCKET_OK);
+   assert(socket_recv_until(&reader, &bytes, slice_construct0("\n"), 4, &length) == SOCKET_ERR_LIMIT);
+
+   /* Peer closes: to_close drains the rest; further reads report CLOSED. */
+   assert(socket_send_all(&writer, slice_construct0("tail")) == SOCKET_OK);
+   socket_close(&writer);
+   Bytes_destruct(&bytes);
+   bytes = Bytes_construct(heap_allocator);
+   assert(socket_recv_to_close(&reader, &bytes) == SOCKET_OK);
+   assert(Bytes_writ(&bytes) == 10 && memcmp(bytes.slice.data, "456789tail", 10) == 0);
+   assert(socket_recv_exact(&reader, &bytes, 1) == SOCKET_ERR_CLOSED);
+   assert(socket_recv_until(&reader, &bytes, slice_construct0("\n"), 4, &length) == SOCKET_ERR_CLOSED);
+
+   socket_close(&reader);
+   assert(reader.fd == -1);
+   Bytes_destruct(&bytes);
+}
+
 int main(void)
 {
+   test_socket();
    test_status_line();
    test_http();
    test_uri();

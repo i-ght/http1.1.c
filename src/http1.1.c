@@ -1,23 +1,13 @@
-#define _GNU_SOURCE
-
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "http1.1.h"
 
 enum
 {
     DEFAULT_PORT = 80,
-    HEAD_MAX = 64 * 1024,
-    RECV_CHUNK = 4096,
-    HOST_MAX = 256
+    HEAD_MAX = 64 * 1024
 };
 
 static bool is_digit(const char c) { return c >= '0' && c <= '9'; }
@@ -106,7 +96,10 @@ struct HttpRequest http_req_construct(const char* method, const struct URI uri, 
         .method = method,
         .uri = uri,
         .headers = headers,
-        .connect_timeout = connect_timeout};
+        .connect_timeout = connect_timeout,
+        .io_timeout = 0,
+        .auto_redirect = true,
+        .max_redirects = 10};
     return req;
 }
 
@@ -120,10 +113,55 @@ struct HttpRequest http_req_construct_cstr(const char* method, const char* uri, 
     return http_req_construct(method, parsed, headers, connect_timeout);
 }
 
-static void components_destruct(struct HttpResponseComponents* components)
+/* Copies s into an exact-size allocation. Empty slices point at a static "". */
+static bool own(const struct Allocator a, struct Slice* s)
 {
+    if (s->length == 0)
+    {
+        *s = slice_construct("", 0);
+        return true;
+    }
+    char* copy = a.resize(a.ctx, NULL, 0, s->length);
+    if (copy == NULL)
+    {
+        return false;
+    }
+    memcpy(copy, s->data, s->length);
+    s->data = copy;
+    return true;
+}
+
+static void disown(const struct Allocator a, const struct Slice s)
+{
+    if (s.length > 0)
+    {
+        a.resize(a.ctx, (char*)s.data, s.length, 0);
+    }
+}
+
+static void free_owned(
+    const struct Allocator a,
+    struct HttpStatusLineOption* status,
+    struct Vec* headers)
+{
+    if (status->some)
+    {
+        disown(a, status->value.reason_phrase);
+        status->some = false;
+    }
+    for (size_t i = 0; i < Vec_count(headers); i++)
+    {
+        const struct HttpHeader* header = Vec_get(headers, i);
+        disown(a, header->key);
+        disown(a, header->value);
+    }
+    Vec_destruct(headers);
+}
+
+static void components_destruct(const struct Allocator a, struct HttpResponseComponents* components)
+{
+    free_owned(a, &components->status, &components->headers);
     Bytes_destruct(&components->raw);
-    Vec_destruct(&components->headers);
     Bytes_destruct(&components->body);
 }
 
@@ -142,8 +180,13 @@ static enum HttpConnectionError violation(struct HttpConnection* connection, con
 struct HttpConnection http_connection_construct(const struct HttpRequest* req, struct Allocator allocator)
 {
     const struct HttpConnection connection = {
-        .socket = -1,
+        .socket = {.fd = -1},
         .req = req,
+        .method = req->method,
+        .uri = req->uri,
+        .uri_text = Bytes_construct(allocator),
+        .redirects = 0,
+        .cross_origin = false,
         .allocator = allocator,
         .responses = Vec_construct(sizeof(struct HttpResponseComponents), allocator),
         .violation = PROTOCOL_VIOLATION_NONE,
@@ -153,76 +196,37 @@ struct HttpConnection http_connection_construct(const struct HttpRequest* req, s
 
 void http_connection_destruct(struct HttpConnection* connection)
 {
-    const int saved_errno = errno;
-    if (connection->socket >= 0)
-    {
-        close(connection->socket);
-        connection->socket = -1;
-    }
+    socket_close(&connection->socket);
     struct HttpResponseComponents components;
     while (Vec_pop_back(&connection->responses, &components) == OK)
     {
-        components_destruct(&components);
+        components_destruct(connection->allocator, &components);
     }
     Vec_destruct(&connection->responses);
-    errno = saved_errno;
+    Bytes_destruct(&connection->uri_text);
 }
 
-/* Non-blocking connect so the timeout can be enforced, then back to blocking. */
-static int connect_with_timeout(const struct addrinfo* ai, const int timeout_ms)
+/* Socket errors that aren't protocol violations. */
+static enum HttpConnectionError socket_error(const enum SocketError err)
 {
-    const int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0)
+    switch (err)
     {
-        return -1;
+    case SOCKET_OK: return HTTP_CONNECT_OK;
+    case SOCKET_ERR_RESOLVE: return HTTP_CONNECT_RESOLVE_ERR;
+    case SOCKET_ERR_TIMEOUT: return HTTP_CONNECT_TIMEOUT_ERR;
+    case SOCKET_ERR_ALLOC: return HTTP_CONNECT_ALLOC_ERR;
+    default: return HTTP_CONNECT_IO_ERR;
     }
-
-    const int flags = fcntl(fd, F_GETFL);
-    int rc = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    if (rc == 0)
-    {
-        rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-    }
-    if (rc < 0 && errno == EINPROGRESS)
-    {
-        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-        rc = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : -1);
-        if (rc == 0)
-        {
-            errno = ETIMEDOUT;
-            rc = -1;
-        }
-        else if (rc > 0)
-        {
-            int err = 0;
-            socklen_t len = sizeof err;
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
-            errno = err;
-            rc = err == 0 ? 0 : -1;
-        }
-    }
-    if (rc == 0)
-    {
-        rc = fcntl(fd, F_SETFL, flags);
-    }
-    if (rc < 0)
-    {
-        const int saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
-        return -1;
-    }
-    return fd;
 }
 
 enum HttpConnectionError http_connect(struct HttpConnection* connection)
 {
-    const struct URI* uri = &connection->req->uri;
-    if (!slice_equal_ignore_case_cstr(uri->scheme, "http") || !uri->authority.some)
+    const struct HttpRequest* req = connection->req;
+    if (!slice_equal_ignore_case_cstr(connection->uri.scheme, "http") || !connection->uri.authority.some)
     {
         return HTTP_CONNECT_URI_ERR;
     }
-    connection->authority = uri->authority.value;
+    connection->authority = connection->uri.authority.value;
 
     /* IP-literal: strip the brackets. IPvFuture can't be resolved. */
     struct Slice host = connection->authority.host;
@@ -234,41 +238,15 @@ enum HttpConnectionError http_connect(struct HttpConnection* connection)
         }
         host = slice_subslice(host, 1, host.length - 1);
     }
-    if (host.length == 0 || host.length >= HOST_MAX)
+    if (host.length == 0)
     {
         return HTTP_CONNECT_URI_ERR;
     }
 
-    char host_cstr[HOST_MAX];
-    memcpy(host_cstr, host.data, host.length);
-    host_cstr[host.length] = '\0';
-
-    char port_cstr[8];
     const struct OptionU16 port = connection->authority.port;
-    snprintf(port_cstr, sizeof port_cstr, "%u", port.some ? port.value : DEFAULT_PORT);
-
-    const struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
-    struct addrinfo* addrs = NULL;
-    if (getaddrinfo(host_cstr, port_cstr, &hints, &addrs) != 0)
-    {
-        return HTTP_CONNECT_RESOLVE_ERR;
-    }
-
-    int fd = -1;
-    for (const struct addrinfo* ai = addrs; ai != NULL && fd < 0; ai = ai->ai_next)
-    {
-        fd = connect_with_timeout(ai, connection->req->connect_timeout);
-    }
-    const int saved_errno = errno;
-    freeaddrinfo(addrs);
-    errno = saved_errno;
-
-    if (fd < 0)
-    {
-        return HTTP_CONNECT_IO_ERR;
-    }
-    connection->socket = fd;
-    return HTTP_CONNECT_OK;
+    return socket_error(socket_connect(
+        &connection->socket, host, port.some ? port.value : DEFAULT_PORT,
+        req->connect_timeout, req->io_timeout));
 }
 
 static bool put(struct Bytes* bytes, const struct Slice s)
@@ -293,20 +271,32 @@ static bool put_cstr(struct Bytes* bytes, const char c_str[])
    Request-URI is abs_path [ "?" query ]; the fragment is never sent.
    Host is required in HTTP/1.1 (14.23); port is omitted when it's the default.
 */
+/*
+   After a redirect the caller's Host no longer applies, and once the target
+   has left the original origin, credentials aren't forwarded.
+*/
+static bool skip_header(const struct HttpConnection* connection, const struct Slice key)
+{
+    return (connection->redirects > 0 && slice_equal_ignore_case_cstr(key, "Host")) ||
+           (connection->cross_origin &&
+            (slice_equal_ignore_case_cstr(key, "Authorization") || slice_equal_ignore_case_cstr(key, "Cookie")));
+}
+
 static bool format_request(const struct HttpConnection* connection, struct Bytes* out)
 {
     const struct HttpRequest* req = connection->req;
+    const struct URI* uri = &connection->uri;
     const struct Authority authority = connection->authority;
 
-    bool ok = put_cstr(out, req->method) && put_cstr(out, " ") &&
-              put(out, req->uri.path.length > 0 ? req->uri.path : slice_construct0("/"));
-    if (req->uri.query.some)
+    bool ok = put_cstr(out, connection->method) && put_cstr(out, " ") &&
+              put(out, uri->path.length > 0 ? uri->path : slice_construct0("/"));
+    if (uri->query.some)
     {
-        ok = ok && put_cstr(out, "?") && put(out, req->uri.query.value);
+        ok = ok && put_cstr(out, "?") && put(out, uri->query.value);
     }
     ok = ok && put_cstr(out, " HTTP/1.1\r\n");
 
-    if (!http_headers_find(&req->headers, "Host").some)
+    if (connection->redirects > 0 || !http_headers_find(&req->headers, "Host").some)
     {
         ok = ok && put_cstr(out, "Host: ") && put(out, authority.host);
         if (authority.port.some && authority.port.value != DEFAULT_PORT)
@@ -321,6 +311,10 @@ static bool format_request(const struct HttpConnection* connection, struct Bytes
     for (size_t i = 0; i < Vec_count(&req->headers); i++)
     {
         const struct HttpHeader* header = Vec_get(&req->headers, i);
+        if (skip_header(connection, header->key))
+        {
+            continue;
+        }
         ok = ok && put(out, header->key) && put_cstr(out, ": ") && put(out, header->value) && put_cstr(out, "\r\n");
     }
 
@@ -336,40 +330,14 @@ static bool format_request(const struct HttpConnection* connection, struct Bytes
 enum HttpConnectionError http_send_req(struct HttpConnection* connection)
 {
     struct Bytes out = Bytes_construct(connection->allocator);
-    enum HttpConnectionError err = HTTP_CONNECT_OK;
-
-    if (!format_request(connection, &out))
+    enum HttpConnectionError err = HTTP_CONNECT_ALLOC_ERR;
+    if (format_request(connection, &out))
     {
-        err = HTTP_CONNECT_ALLOC_ERR;
+        err = socket_error(socket_send_all(
+            &connection->socket, slice_construct(out.slice.data, Bytes_writ(&out))));
     }
-
-    size_t sent = 0;
-    while (err == HTTP_CONNECT_OK && sent < Bytes_writ(&out))
-    {
-        const ssize_t n = send(connection->socket, out.slice.data + sent, Bytes_writ(&out) - sent, MSG_NOSIGNAL);
-        if (n < 0 && errno != EINTR)
-        {
-            err = HTTP_CONNECT_IO_ERR;
-        }
-        else if (n > 0)
-        {
-            sent += (size_t)n;
-        }
-    }
-
     Bytes_destruct(&out);
     return err;
-}
-
-/* recv, retrying on EINTR. */
-static ssize_t receive(const int socket, char buffer[], const size_t capacity)
-{
-    ssize_t n;
-    do
-    {
-        n = recv(socket, buffer, capacity, 0);
-    } while (n < 0 && errno == EINTR);
-    return n;
 }
 
 enum HttpConnectionError http_recv_head(struct HttpConnection* connection)
@@ -384,38 +352,17 @@ enum HttpConnectionError http_recv_head(struct HttpConnection* connection)
     }
     struct HttpResponseComponents* response = last_response(connection);
 
-    /* The CRLFCRLF may straddle two recvs, so re-search the last 3 bytes. */
-    uint64_t searched = 0;
-    for (;;)
+    size_t length;
+    const enum SocketError err = socket_recv_until(
+        &connection->socket, &response->raw, slice_construct0("\r\n\r\n"), HEAD_MAX, &length);
+    switch (err)
     {
-        const struct Slice received = slice_construct(response->raw.slice.data, Bytes_writ(&response->raw));
-        const struct OptionU64 at = slice_index_of_cstr(slice_drop(received, searched), "\r\n\r\n");
-        if (at.some)
-        {
-            response->head = slice_take(received, searched + at.value + 4);
-            return HTTP_CONNECT_OK;
-        }
-        searched = received.length >= 3 ? received.length - 3 : 0;
-
-        if (received.length >= HEAD_MAX)
-        {
-            return violation(connection, PROTOCOL_VIOLATION_HEAD_TOO_LARGE);
-        }
-
-        char buffer[RECV_CHUNK];
-        const ssize_t n = receive(connection->socket, buffer, sizeof buffer);
-        if (n < 0)
-        {
-            return HTTP_CONNECT_IO_ERR;
-        }
-        if (n == 0)
-        {
-            return violation(connection, PROTOCOL_VIOLATION_CRLFCRLF_NOT_FOUND);
-        }
-        if (Bytes_write(&response->raw, (const uint8_t*)buffer, (size_t)n) != OK)
-        {
-            return HTTP_CONNECT_ALLOC_ERR;
-        }
+    case SOCKET_OK:
+        response->head = slice_construct(response->raw.slice.data, length);
+        return HTTP_CONNECT_OK;
+    case SOCKET_ERR_CLOSED: return violation(connection, PROTOCOL_VIOLATION_CRLFCRLF_NOT_FOUND);
+    case SOCKET_ERR_LIMIT: return violation(connection, PROTOCOL_VIOLATION_HEAD_TOO_LARGE);
+    default: return socket_error(err);
     }
 }
 
@@ -442,45 +389,54 @@ static bool is_token(const struct Slice s)
    Header fields can be extended over multiple lines by preceding each
    extra line with at least one SP or HT. The folded value keeps its
    CRLF + whitespace, which is equivalent to a single SP.
+
+   The status reason and every key/value are copied out of raw, which is
+   then freed.
 */
+static struct Slice next_line(struct Slice* rest)
+{
+    const uint64_t end = slice_index_of_cstr(*rest, "\r\n").value;
+    const struct Slice line = slice_take(*rest, end);
+    *rest = slice_drop(*rest, end + 2);
+    return line;
+}
+
+static bool is_folded(const struct Slice s)
+{
+    return s.length > 0 && (s.data[0] == ' ' || s.data[0] == '\t');
+}
+
 enum HttpConnectionError http_parse_head(struct HttpConnection* connection)
 {
+    const struct Allocator a = connection->allocator;
     struct HttpResponseComponents* response = last_response(connection);
     /* Drop the final empty line so every remaining line ends in CRLF. */
     struct Slice rest = slice_take(response->head, response->head.length - 2);
 
-    bool first = true;
+    struct HttpStatusLine status;
+    connection->status_line_error = http_parse_status_line(next_line(&rest), &status);
+    if (connection->status_line_error != PARSE_STATUS_LINE_OK)
+    {
+        return violation(connection, PROTOCOL_VIOLATION_INVALID_STATUS_LINE);
+    }
+    if (!own(a, &status.reason_phrase))
+    {
+        return HTTP_CONNECT_ALLOC_ERR;
+    }
+    response->status.some = true;
+    response->status.value = status;
+
     while (rest.length > 0)
     {
-        const uint64_t end = slice_index_of_cstr(rest, "\r\n").value;
-        const struct Slice line = slice_take(rest, end);
-        rest = slice_drop(rest, end + 2);
-
-        if (first)
+        struct Slice line = next_line(&rest);
+        if (is_folded(line))
         {
-            first = false;
-            struct HttpStatusLine status;
-            connection->status_line_error = http_parse_status_line(line, &status);
-            if (connection->status_line_error != PARSE_STATUS_LINE_OK)
-            {
-                return violation(connection, PROTOCOL_VIOLATION_INVALID_STATUS_LINE);
-            }
-            response->status.some = true;
-            response->status.value = status;
-            continue;
+            return violation(connection, PROTOCOL_VIOLATION_INVALID_HEADER);
         }
-
-        if (line.length > 0 && (line.data[0] == ' ' || line.data[0] == '\t'))
+        while (is_folded(rest))
         {
-            const size_t count = Vec_count(&response->headers);
-            if (count == 0)
-            {
-                return violation(connection, PROTOCOL_VIOLATION_INVALID_HEADER);
-            }
-            struct HttpHeader* header = Vec_get(&response->headers, count - 1);
-            const char* start = header->value.length > 0 ? header->value.data : line.data;
-            header->value = slice_trim(slice_construct(start, (uint64_t)(line.data + line.length - start)));
-            continue;
+            const struct Slice continuation = next_line(&rest);
+            line = slice_construct(line.data, (uint64_t)(continuation.data + continuation.length - line.data));
         }
 
         const struct OptionU64 colon = slice_index_of_cstr(line, ":");
@@ -488,15 +444,29 @@ enum HttpConnectionError http_parse_head(struct HttpConnection* connection)
         {
             return violation(connection, PROTOCOL_VIOLATION_INVALID_HEADER);
         }
-        const struct HttpHeader header = {
+        struct HttpHeader header = {
             .key = slice_take(line, colon.value),
             .value = slice_trim(slice_drop(line, colon.value + 1))};
+
+        if (!own(a, &header.key))
+        {
+            return HTTP_CONNECT_ALLOC_ERR;
+        }
+        if (!own(a, &header.value))
+        {
+            disown(a, header.key);
+            return HTTP_CONNECT_ALLOC_ERR;
+        }
         if (Vec_push_back(&response->headers, &header) != OK)
         {
+            disown(a, header.key);
+            disown(a, header.value);
             return HTTP_CONNECT_ALLOC_ERR;
         }
     }
 
+    Bytes_destruct(&response->raw);
+    response->head = slice_construct("", 0);
     return HTTP_CONNECT_OK;
 }
 
@@ -527,68 +497,106 @@ enum HttpConnectionError http_recv_body(struct HttpConnection* connection)
 {
     struct HttpResponseComponents* response = last_response(connection);
     assert(response->status.some);
-
-    /* Bytes received past the head belong to the body. Take them out of raw. */
-    const struct Slice leftover = slice_drop(
-        slice_construct(response->raw.slice.data, Bytes_writ(&response->raw)),
-        response->head.length);
     const int code = response->status.value.code;
 
-    enum HttpConnectionError err = HTTP_CONNECT_OK;
-    if (strcmp(connection->req->method, "HEAD") == 0 || code / 100 == 1 || code == 204 || code == 304)
+    if (strcmp(connection->method, "HEAD") == 0 || code / 100 == 1 || code == 204 || code == 304)
     {
-        goto done;
+        return HTTP_CONNECT_OK;
     }
 
     const struct OptionSlice encoding = http_headers_find(&response->headers, "Transfer-Encoding");
     if (encoding.some && !slice_equal_ignore_case_cstr(encoding.value, "identity"))
     {
-        err = violation(connection, PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING);
-        goto done;
+        return violation(connection, PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING);
     }
 
     const struct OptionSlice length_header = http_headers_find(&response->headers, "Content-Length");
-    uint64_t length = UINT64_MAX;
-    if (length_header.some && !parse_content_length(length_header.value, &length))
+    if (!length_header.some)
     {
-        err = violation(connection, PROTOCOL_VIOLATION_INVALID_CONTENT_LENGTH);
-        goto done;
+        return socket_error(socket_recv_to_close(&connection->socket, &response->body));
     }
 
-    if (!put(&response->body, slice_take(leftover, leftover.length < length ? leftover.length : length)))
+    uint64_t length;
+    if (!parse_content_length(length_header.value, &length))
     {
-        err = HTTP_CONNECT_ALLOC_ERR;
-        goto done;
+        return violation(connection, PROTOCOL_VIOLATION_INVALID_CONTENT_LENGTH);
+    }
+    const enum SocketError err = socket_recv_exact(&connection->socket, &response->body, length);
+    return err == SOCKET_ERR_CLOSED
+        ? violation(connection, PROTOCOL_VIOLATION_BODY_TRUNCATED)
+        : socket_error(err);
+}
+
+static uint16_t effective_port(const struct Authority* a)
+{
+    return a->port.some ? a->port.value : DEFAULT_PORT;
+}
+
+/* RFC 6454 origin: scheme, host, port. */
+static bool same_origin(const struct URI* a, const struct URI* b)
+{
+    return a->authority.some && b->authority.some &&
+           slice_equal_ignore_case(a->scheme, b->scheme) &&
+           slice_equal_ignore_case(a->authority.value.host, b->authority.value.host) &&
+           effective_port(&a->authority.value) == effective_port(&b->authority.value);
+}
+
+/*
+10.3 Redirection 3xx
+
+   301, 302 and 307 are followed for GET and HEAD only (other methods need
+   user confirmation). 303 is followed with GET (HEAD stays HEAD).
+   300 and 305 aren't followed. Location may be a relative reference,
+   resolved against the current target (RFC 7231 7.1.2).
+*/
+enum HttpConnectionError http_redirect(struct HttpConnection* connection, bool* followed)
+{
+    *followed = false;
+    const struct HttpResponseComponents* response = last_response(connection);
+    const int code = response->status.value.code;
+    const bool safe = strcmp(connection->method, "GET") == 0 || strcmp(connection->method, "HEAD") == 0;
+
+    const bool redirect = code == HTTP_STATUS_SEE_OTHER ||
+        (safe && (code == HTTP_STATUS_MOVED_PERMANENTLY || code == HTTP_STATUS_FOUND || code == HTTP_STATUS_TEMPORARY_REDIRECT));
+    const struct OptionSlice location = http_headers_find(&response->headers, "Location");
+    if (!redirect || !location.some)
+    {
+        return HTTP_CONNECT_OK;
+    }
+    if (connection->redirects >= connection->req->max_redirects)
+    {
+        return HTTP_CONNECT_REDIRECT_LIMIT_ERR;
     }
 
-    while (Bytes_writ(&response->body) < length)
+    struct URI ref;
+    if (uri_parse_reference(location.value, &ref) != URI_PARSE_OK)
     {
-        char buffer[RECV_CHUNK];
-        const uint64_t remaining = length - Bytes_writ(&response->body);
-        const ssize_t n = receive(connection->socket, buffer, remaining < sizeof buffer ? remaining : sizeof buffer);
-        if (n < 0)
-        {
-            err = HTTP_CONNECT_IO_ERR;
-            break;
-        }
-        if (n == 0)
-        {
-            if (length_header.some)
-            {
-                err = violation(connection, PROTOCOL_VIOLATION_BODY_TRUNCATED);
-            }
-            break;
-        }
-        if (Bytes_write(&response->body, (const uint8_t*)buffer, (size_t)n) != OK)
-        {
-            err = HTTP_CONNECT_ALLOC_ERR;
-            break;
-        }
+        return violation(connection, PROTOCOL_VIOLATION_INVALID_LOCATION);
     }
 
-done:
-    response->raw.writ = response->head.length;
-    return err;
+    struct Bytes text = Bytes_construct(connection->allocator);
+    struct URI target;
+    const enum URIParseError err = uri_resolve(&connection->uri, &ref, &text, &target);
+    if (err != URI_PARSE_OK)
+    {
+        Bytes_destruct(&text);
+        return err == URI_PARSE_ERR_ALLOC
+            ? HTTP_CONNECT_ALLOC_ERR
+            : violation(connection, PROTOCOL_VIOLATION_INVALID_LOCATION);
+    }
+
+    connection->cross_origin = connection->cross_origin || !same_origin(&connection->uri, &target);
+    Bytes_destruct(&connection->uri_text);
+    connection->uri_text = text;
+    connection->uri = target;
+    if (code == HTTP_STATUS_SEE_OTHER && strcmp(connection->method, "HEAD") != 0)
+    {
+        connection->method = "GET";
+    }
+    socket_close(&connection->socket);
+    connection->redirects++;
+    *followed = true;
+    return HTTP_CONNECT_OK;
 }
 
 enum HttpConnectionError http_retrieve_response(
@@ -600,18 +608,31 @@ enum HttpConnectionError http_retrieve_response(
     struct HttpConnection connection = http_connection_construct(req, allocator);
 
     enum HttpConnectionError err;
-    if ((err = http_connect(&connection)) == HTTP_CONNECT_OK &&
-        (err = http_send_req(&connection)) == HTTP_CONNECT_OK &&
-        (err = http_recv_head(&connection)) == HTTP_CONNECT_OK &&
-        (err = http_parse_head(&connection)) == HTTP_CONNECT_OK &&
-        (err = http_recv_body(&connection)) == HTTP_CONNECT_OK)
+    bool followed;
+    do
+    {
+        followed = false;
+        if ((err = http_connect(&connection)) != HTTP_CONNECT_OK ||
+            (err = http_send_req(&connection)) != HTTP_CONNECT_OK ||
+            (err = http_recv_head(&connection)) != HTTP_CONNECT_OK ||
+            (err = http_parse_head(&connection)) != HTTP_CONNECT_OK ||
+            (err = http_recv_body(&connection)) != HTTP_CONNECT_OK)
+        {
+            break;
+        }
+        if (req->auto_redirect)
+        {
+            err = http_redirect(&connection, &followed);
+        }
+    } while (err == HTTP_CONNECT_OK && followed);
+
+    if (err == HTTP_CONNECT_OK)
     {
         struct HttpResponseComponents present;
         Vec_pop_back(&connection.responses, &present);
         response->status = present.status.value;
         response->headers = present.headers;
         response->content = present.body;
-        response->raw = present.raw;
     }
 
     if (violation_kind != NULL)
@@ -624,7 +645,8 @@ enum HttpConnectionError http_retrieve_response(
 
 void http_response_destruct(struct HttpResponse* response)
 {
-    Vec_destruct(&response->headers);
+    const struct Allocator a = response->content.allocator;
+    struct HttpStatusLineOption status = {.some = true, .value = response->status};
+    free_owned(a, &status, &response->headers);
     Bytes_destruct(&response->content);
-    Bytes_destruct(&response->raw);
 }

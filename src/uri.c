@@ -33,6 +33,7 @@
 
 */
 
+#include <stdio.h>
 #include <string.h>
 
 #include "uri.h"
@@ -95,15 +96,20 @@ static uint64_t span_until(const struct Slice s, uint64_t i, const char stops[])
 }
 
 /* ^(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))? */
-static bool split_components(const struct Slice s, struct URIComponents* c)
+static void split_components(const struct Slice s, struct URIComponents* c)
 {
+   /* No scheme (relative reference): scheme is left empty. */
    uint64_t i = span_until(s, 0, ":/?#");
    if (i == 0 || i == s.length || s.data[i] != ':')
    {
-      return false;
+      c->scheme = slice_take(s, 0);
+      i = 0;
    }
-   c->scheme = slice_take(s, i);
-   i++;
+   else
+   {
+      c->scheme = slice_take(s, i);
+      i++;
+   }
 
    c->authority = option_slice_none();
    if (i + 1 < s.length && s.data[i] == '/' && s.data[i + 1] == '/')
@@ -130,7 +136,6 @@ static bool split_components(const struct Slice s, struct URIComponents* c)
    {
       c->fragment = option_slice_some(slice_drop(s, i + 1));
    }
-   return true;
 }
 
 /* scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) */
@@ -357,13 +362,22 @@ static enum URIParseError parse_authority(struct Slice s, struct Authority* a)
 
    The split guarantees the path rules: after an authority the path is empty
    or starts with "/"; without one it cannot start with "//".
+
+   relative-ref  = relative-part [ "?" query ] [ "#" fragment ]
+   path-noscheme = segment-nz-nc *( "/" segment )   ; first segment has no ":"
 */
-enum URIParseError uri_parse(const struct Slice text, struct URI* uri)
+static enum URIParseError parse(const struct Slice text, const bool require_scheme, struct URI* uri)
 {
    struct URIComponents c;
-   if (!split_components(text, &c) || !valid_scheme(c.scheme))
+   split_components(text, &c);
+   if (c.scheme.length > 0 ? !valid_scheme(c.scheme) : require_scheme)
    {
       return URI_PARSE_ERR_SCHEME;
+   }
+   if (c.scheme.length == 0 && !c.authority.some &&
+       span_until(c.path, 0, "/") > span_until(c.path, 0, ":"))
+   {
+      return URI_PARSE_ERR_PATH;
    }
 
    struct URI result = {.scheme = c.scheme, .path = c.path, .query = c.query, .fragment = c.fragment};
@@ -393,4 +407,189 @@ enum URIParseError uri_parse(const struct Slice text, struct URI* uri)
 
    *uri = result;
    return URI_PARSE_OK;
+}
+
+enum URIParseError uri_parse(const struct Slice text, struct URI* uri)
+{
+   return parse(text, true, uri);
+}
+
+enum URIParseError uri_parse_reference(const struct Slice text, struct URI* uri)
+{
+   return parse(text, false, uri);
+}
+
+static bool put(struct Bytes* out, const struct Slice s)
+{
+   return s.length == 0 || Bytes_write(out, (const uint8_t*)s.data, s.length) == OK;
+}
+
+static bool put_cstr(struct Bytes* out, const char c_str[])
+{
+   return put(out, slice_construct0(c_str));
+}
+
+/* Truncates out back to the last "/" at or after start (5.2.4 C). */
+static void remove_last_segment(struct Bytes* out, const size_t start)
+{
+   size_t end = out->writ;
+   while (end > start && out->slice.data[end - 1] != '/')
+   {
+      end--;
+   }
+   out->writ = end > start ? end - 1 : start;
+}
+
+/* 5.2.4. Remove Dot Segments: appends the result to out. */
+static bool remove_dot_segments(struct Slice in, struct Bytes* out)
+{
+   const size_t start = out->writ;
+   while (in.length > 0)
+   {
+      if (slice_starts_with_cstr(in, "../"))
+      {
+         in = slice_drop(in, 3);
+      }
+      else if (slice_starts_with_cstr(in, "./"))
+      {
+         in = slice_drop(in, 2);
+      }
+      else if (slice_starts_with_cstr(in, "/./"))
+      {
+         in = slice_drop(in, 2);
+      }
+      else if (slice_equal_cstr(in, "/."))
+      {
+         in = slice_take(in, 1);
+      }
+      else if (slice_starts_with_cstr(in, "/../"))
+      {
+         in = slice_drop(in, 3);
+         remove_last_segment(out, start);
+      }
+      else if (slice_equal_cstr(in, "/.."))
+      {
+         in = slice_take(in, 1);
+         remove_last_segment(out, start);
+      }
+      else if (slice_equal_cstr(in, ".") || slice_equal_cstr(in, ".."))
+      {
+         in = slice_drop(in, in.length);
+      }
+      else
+      {
+         const uint64_t end = span_until(in, 1, "/");
+         if (!put(out, slice_take(in, end)))
+         {
+            return false;
+         }
+         in = slice_drop(in, end);
+      }
+   }
+   return true;
+}
+
+/* 5.2.3. Merge Paths, then remove dot segments. */
+static bool merge(const struct URI* base, const struct Slice path, struct Bytes* out)
+{
+   struct Bytes merged = Bytes_construct(out->allocator);
+   bool ok;
+   if (base->authority.some && base->path.length == 0)
+   {
+      ok = put_cstr(&merged, "/") && put(&merged, path);
+   }
+   else
+   {
+      uint64_t slash = base->path.length;
+      while (slash > 0 && base->path.data[slash - 1] != '/')
+      {
+         slash--;
+      }
+      ok = put(&merged, slice_take(base->path, slash)) && put(&merged, path);
+   }
+   ok = ok && remove_dot_segments(slice_construct(merged.slice.data, merged.writ), out);
+   Bytes_destruct(&merged);
+   return ok;
+}
+
+static bool put_authority(struct Bytes* out, const struct Authority* a)
+{
+   bool ok = put_cstr(out, "//");
+   if (a->user_info.some)
+   {
+      ok = ok && put(out, a->user_info.value) && put_cstr(out, "@");
+   }
+   ok = ok && put(out, a->host);
+   if (a->port.some)
+   {
+      char port[8];
+      snprintf(port, sizeof port, ":%u", a->port.value);
+      ok = ok && put_cstr(out, port);
+   }
+   return ok;
+}
+
+/* 5.2.2. Transform References (strict), recomposed per 5.3. */
+enum URIParseError uri_resolve(
+    const struct URI* base,
+    const struct URI* ref,
+    struct Bytes* out,
+    struct URI* target)
+{
+   assert(base->scheme.length > 0);
+   const size_t origin = out->writ;
+
+   const struct URI* authority_from;
+   struct OptionSlice query = ref->query;
+   bool ok = put(out, ref->scheme.length > 0 ? ref->scheme : base->scheme) && put_cstr(out, ":");
+
+   if (ref->scheme.length > 0 || ref->authority.some)
+   {
+      authority_from = ref;
+   }
+   else
+   {
+      authority_from = base;
+   }
+   if (authority_from->authority.some)
+   {
+      ok = ok && put_authority(out, &authority_from->authority.value);
+   }
+
+   if (authority_from == ref)
+   {
+      ok = ok && remove_dot_segments(ref->path, out);
+   }
+   else if (ref->path.length == 0)
+   {
+      ok = ok && put(out, base->path);
+      if (!ref->query.some)
+      {
+         query = base->query;
+      }
+   }
+   else if (ref->path.data[0] == '/')
+   {
+      ok = ok && remove_dot_segments(ref->path, out);
+   }
+   else
+   {
+      ok = ok && merge(base, ref->path, out);
+   }
+
+   if (query.some)
+   {
+      ok = ok && put_cstr(out, "?") && put(out, query.value);
+   }
+   if (ref->fragment.some)
+   {
+      ok = ok && put_cstr(out, "#") && put(out, ref->fragment.value);
+   }
+
+   if (!ok)
+   {
+      out->writ = origin;
+      return URI_PARSE_ERR_ALLOC;
+   }
+   return uri_parse(slice_construct(out->slice.data + origin, out->writ - origin), target);
 }

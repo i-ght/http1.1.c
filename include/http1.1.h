@@ -3,6 +3,7 @@
 
 #include "allocator.h"
 #include "bytes.h"
+#include "socket.h"
 #include "uri.h"
 #include "vec.h"
 
@@ -93,7 +94,7 @@ enum ParseHttpStatusLineError
 /* line excludes the trailing CRLF. reason_phrase points into line. */
 enum ParseHttpStatusLineError http_parse_status_line(struct Slice line, struct HttpStatusLine* status);
 
-/* Slices, so response headers can point into the received bytes without copying. */
+/* Request headers borrow from the caller. Response headers own their key/value. */
 struct HttpHeader
 {
     struct Slice key;
@@ -113,6 +114,9 @@ struct HttpRequest
     struct URI uri;
     struct Vec headers /* T=HttpHeader */;
     int connect_timeout; /* milliseconds, <= 0 waits forever */
+    int io_timeout; /* per send/recv wait in milliseconds, <= 0 waits forever (the default) */
+    bool auto_redirect; /* follow 301/302/303/307 in http_retrieve_response (default true) */
+    unsigned max_redirects; /* default 10 */
 };
 
 struct HttpRequest http_req_construct(const char* method, const struct URI uri, struct Vec headers, int connect_timeout);
@@ -122,10 +126,10 @@ struct HttpRequest http_req_construct_cstr(const char* method, const char* uri, 
 /* will be parsed as the request progresses */
 struct HttpResponseComponents
 {
-    struct Bytes raw;   /* everything received for this response before the body is split off */
+    struct Bytes raw;   /* the head as received; freed by parse_head */
     struct Slice head;  /* raw up to and including CRLFCRLF; set by recv_head */
-    struct HttpStatusLineOption status; /* set to some if parsed successfully */
-    struct Vec headers; /* T=HttpHeader, slices into head */
+    struct HttpStatusLineOption status; /* set to some if parsed successfully; owns reason_phrase */
+    struct Vec headers; /* T=HttpHeader, owned copies made by parse_head */
     struct Bytes body;
 };
 
@@ -148,6 +152,7 @@ enum ProtocolViolationKind
     PROTOCOL_VIOLATION_INVALID_CONTENT_LENGTH,
     PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING, /* chunked: not yet */
     PROTOCOL_VIOLATION_BODY_TRUNCATED, /* closed before Content-Length bytes arrived */
+    PROTOCOL_VIOLATION_INVALID_LOCATION, /* redirect Location isn't a valid URI-reference */
 };
 
 enum HttpConnectionError
@@ -156,15 +161,22 @@ enum HttpConnectionError
     HTTP_CONNECT_URI_ERR, /* not http://, or host can't be used */
     HTTP_CONNECT_RESOLVE_ERR, /* getaddrinfo failed */
     HTTP_CONNECT_IO_ERR,  /* see errno */
+    HTTP_CONNECT_TIMEOUT_ERR, /* connect_timeout or io_timeout elapsed */
     HTTP_CONNECT_ALLOC_ERR,
     HTTP_CONNECT_PROTOCOL_VIOLATION_ERR, /* see HttpConnection.violation */
+    HTTP_CONNECT_REDIRECT_LIMIT_ERR, /* more than max_redirects */
     /* HTTP_CONNECT_TLS_ERR */
 };
 
 struct HttpConnection
 {
-    int socket; /* -1 when closed */
+    struct Socket socket;
     const struct HttpRequest* req;
+    const char* method; /* req->method, or GET after a 303 */
+    struct URI uri;     /* current target: req->uri, then each resolved Location */
+    struct Bytes uri_text; /* owns uri after a redirect */
+    unsigned redirects;
+    bool cross_origin;  /* a redirect left req->uri's origin: Authorization/Cookie dropped */
     struct Authority authority;
     struct Allocator allocator;
     struct Vec responses; /* T=HttpResponseComponents */
@@ -182,13 +194,15 @@ enum HttpConnectionError http_send_req(struct HttpConnection* connection);
 enum HttpConnectionError http_recv_head(struct HttpConnection* connection); /* appends a response */
 enum HttpConnectionError http_parse_head(struct HttpConnection* connection);
 enum HttpConnectionError http_recv_body(struct HttpConnection* connection);
+/* If the last response is a redirect to follow, retargets the connection and
+   closes the socket; run the steps again from http_connect. */
+enum HttpConnectionError http_redirect(struct HttpConnection* connection, bool* followed);
 
 struct HttpResponse
 {
     struct HttpStatusLine status;
     struct Vec headers; /*T=HttpHeader*/
     struct Bytes content;
-    struct Bytes raw; /* owns the memory status and headers point into */
 };
 
 /*
