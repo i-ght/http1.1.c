@@ -42,11 +42,11 @@ The following are two example URIs and their component parts:
 
 */
 
-#include <stdint.h>
-#include <slice.h>
-#include <string.h>
+#ifndef _URI_H_
+#define _URI_H_
 
-typedef uint32_t u32;
+#include "slice.h"
+
 typedef uint16_t u16;
 
 enum URIParseError
@@ -71,3 +71,17 @@ struct URI
    struct Slice fragment;
 };
 
+struct URIComponents
+{
+   struct Slice tail;
+   struct OptionSlice scheme;
+   struct OptionSlice authority;
+   struct OptionSlice path;
+   struct OptionSlice query;
+   struct OptionSlice fragment;
+};
+
+struct URIComponents structure_uri_components(
+    struct Slice supposed_uri);
+
+#endif

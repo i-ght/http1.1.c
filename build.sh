@@ -1,1 +1,1 @@
-gcc -fdiagnostics-color=always -g ./uri.c -I./ -o http1.1
+gcc -fdiagnostics-color=always -g ./slice.c ./code.c ./uri.c -I./ -o http1.1
