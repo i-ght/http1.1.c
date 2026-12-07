@@ -18,28 +18,12 @@ struct Slice uris[] = {
    slice_construct0("telnet://192.0.2.16:80/"),
     slice_construct0("urn:oasis:names:specification:docbook:dtd:xml:4.1.2")
 };
-   
-   for (int i = 0; i < 12; i++) {
-      const struct Slice uri = uris[i];
-      const struct URIComponents components = structure_uri_components(uri);
-
-      char buffer[8192] = {0};
-      slicef(components.scheme.value, buffer);
-      printf("scheme=%s\n", buffer);
-
-      slicef(components.authority.value, buffer);
-      printf("authority=%s\n", buffer);
-
-      slicef(components.path.value, buffer);
-      printf("path=%s\n", buffer);
-
-      slicef(components.query.value, buffer);
-      printf("query=%s\n", buffer);
-
-      slicef(components.fragment.value, buffer);
-      printf("fragment=%s\n", buffer);
-
-   }
-
+   /* TODO: Verify */
    return 0;
 }
+
+/* TODO:
+structure files
+finish URI RFC impl
+return URI struct instead of components. (components is internal)
+finish test code for URI*/
