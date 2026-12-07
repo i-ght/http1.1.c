@@ -33,228 +33,364 @@
 
 */
 
-#include <stdio.h>
-#include <stdbool.h>
-#include <stdlib.h>
+#include <string.h>
 
 #include "uri.h"
 
-struct OptionSlice parse_scheme(
-    struct Slice tail,
-    uint32_t *index_of_colon)
+/* Internal: raw components split per RFC 3986 Appendix B, not yet validated. */
+struct URIComponents
 {
+   struct Slice scheme;
+   struct OptionSlice authority;
+   struct Slice path;
+   struct OptionSlice query;
+   struct OptionSlice fragment;
+};
 
-   struct OptionU64 index = {0};
-   if (!(index = slice_index_of_cstr(tail, ":")).some)
-   {
-      return option_slice_none();
-   }
-
-   *index_of_colon = index.value;
-   const struct Slice scheme = slice_construct(tail.data, *index_of_colon);
-   return option_slice_some(scheme);
+static bool in_set(const char c, const char set[])
+{
+   return c != '\0' && strchr(set, c) != NULL;
 }
 
-static bool has_authority(const struct Slice tail)
+static bool is_alpha(const char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static bool is_digit(const char c) { return c >= '0' && c <= '9'; }
+static bool is_hex(const char c) { return is_digit(c) || in_set(c, "abcdefABCDEF"); }
+
+/* unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~" */
+static bool is_unreserved(const char c) { return is_alpha(c) || is_digit(c) || in_set(c, "-._~"); }
+
+/* sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "=" */
+static bool is_sub_delim(const char c) { return in_set(c, "!$&'()*+,;="); }
+
+/* True if every char is unreserved, sub-delims, pct-encoded or in extra. */
+static bool valid_chars(const struct Slice s, const char extra[])
 {
-   const struct Slice slashSlash = slice_construct0("//");
-   if (!slice_starts_with(tail, slashSlash))
+   for (uint64_t i = 0; i < s.length; i++)
+   {
+      const char c = s.data[i];
+      if (c == '%')
+      {
+         if (i + 2 >= s.length || !is_hex(s.data[i + 1]) || !is_hex(s.data[i + 2]))
+         {
+            return false;
+         }
+         i += 2;
+      }
+      else if (!is_unreserved(c) && !is_sub_delim(c) && !in_set(c, extra))
+      {
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Index of the first char at or after i that is in stops, else s.length. */
+static uint64_t span_until(const struct Slice s, uint64_t i, const char stops[])
+{
+   while (i < s.length && !in_set(s.data[i], stops))
+   {
+      i++;
+   }
+   return i;
+}
+
+/* ^(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))? */
+static bool split_components(const struct Slice s, struct URIComponents* c)
+{
+   uint64_t i = span_until(s, 0, ":/?#");
+   if (i == 0 || i == s.length || s.data[i] != ':')
+   {
+      return false;
+   }
+   c->scheme = slice_take(s, i);
+   i++;
+
+   c->authority = option_slice_none();
+   if (i + 1 < s.length && s.data[i] == '/' && s.data[i + 1] == '/')
+   {
+      const uint64_t j = span_until(s, i + 2, "/?#");
+      c->authority = option_slice_some(slice_subslice(s, i + 2, j));
+      i = j;
+   }
+
+   uint64_t j = span_until(s, i, "?#");
+   c->path = slice_subslice(s, i, j);
+   i = j;
+
+   c->query = option_slice_none();
+   if (i < s.length && s.data[i] == '?')
+   {
+      j = span_until(s, i + 1, "#");
+      c->query = option_slice_some(slice_subslice(s, i + 1, j));
+      i = j;
+   }
+
+   c->fragment = option_slice_none();
+   if (i < s.length && s.data[i] == '#')
+   {
+      c->fragment = option_slice_some(slice_drop(s, i + 1));
+   }
+   return true;
+}
+
+/* scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) */
+static bool valid_scheme(const struct Slice s)
+{
+   if (s.length == 0 || !is_alpha(s.data[0]))
+   {
+      return false;
+   }
+   for (uint64_t i = 1; i < s.length; i++)
+   {
+      if (!is_alpha(s.data[i]) && !is_digit(s.data[i]) && !in_set(s.data[i], "+-."))
+      {
+         return false;
+      }
+   }
+   return true;
+}
+
+/*
+   IPv4address = dec-octet "." dec-octet "." dec-octet "." dec-octet
+   dec-octet   = 0-255 without leading zeros
+*/
+static bool valid_ipv4(const struct Slice s)
+{
+   uint64_t i = 0;
+   for (int octet = 0; octet < 4; octet++)
+   {
+      if (octet > 0)
+      {
+         if (i >= s.length || s.data[i] != '.')
+         {
+            return false;
+         }
+         i++;
+      }
+      const uint64_t start = i;
+      unsigned value = 0;
+      while (i < s.length && is_digit(s.data[i]) && i - start < 3)
+      {
+         value = value * 10 + (unsigned)(s.data[i] - '0');
+         i++;
+      }
+      const uint64_t len = i - start;
+      if (len == 0 || value > 255 || (len > 1 && s.data[start] == '0'))
+      {
+         return false;
+      }
+   }
+   return i == s.length;
+}
+
+/* IPv6address: 8 h16 groups (ls32 may be IPv4), at most one "::" for 1+ zero groups. */
+static bool valid_ipv6(const struct Slice s)
+{
+   int groups = 0;
+   bool elided = false;
+   uint64_t i = 0;
+
+   if (slice_starts_with_cstr(s, "::"))
+   {
+      elided = true;
+      i = 2;
+   }
+   else if (s.length > 0 && s.data[0] == ':')
    {
       return false;
    }
 
+   while (i < s.length)
+   {
+      if (valid_ipv4(slice_drop(s, i)))
+      {
+         groups += 2;
+         break;
+      }
+
+      const uint64_t start = i;
+      while (i < s.length && is_hex(s.data[i]) && i - start < 4)
+      {
+         i++;
+      }
+      if (i == start)
+      {
+         return false;
+      }
+      groups++;
+
+      if (i == s.length)
+      {
+         break;
+      }
+      if (s.data[i] != ':')
+      {
+         return false;
+      }
+      i++;
+      if (i < s.length && s.data[i] == ':')
+      {
+         if (elided)
+         {
+            return false;
+         }
+         elided = true;
+         i++;
+      }
+      else if (i == s.length)
+      {
+         return false;
+      }
+   }
+
+   return elided ? groups <= 7 : groups == 8;
+}
+
+/* IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ) */
+static bool valid_ipvfuture(const struct Slice s)
+{
+   uint64_t i = 1;
+   while (i < s.length && is_hex(s.data[i]))
+   {
+      i++;
+   }
+   if (i == 1 || i >= s.length || s.data[i] != '.' || i + 1 == s.length)
+   {
+      return false;
+   }
+   for (i++; i < s.length; i++)
+   {
+      if (!is_unreserved(s.data[i]) && !is_sub_delim(s.data[i]) && s.data[i] != ':')
+      {
+         return false;
+      }
+   }
    return true;
 }
 
-static bool slice_index_of_any(
-    const struct Slice slice,
-    const struct Slice values,
-    uint32_t *index,
-    char *unit)
+/* port = *DIGIT */
+static bool parse_port(const struct Slice s, struct OptionU16* port)
 {
-   for (uint32_t i = 0; i < slice.length; i++)
+   uint32_t value = 0;
+   for (uint64_t i = 0; i < s.length; i++)
    {
-      for (uint32_t j = 0; j < values.length; j++)
+      if (!is_digit(s.data[i]))
       {
-         if (slice.data[i] == values.data[j])
-         {
-            *index = i;
-            *unit = slice.data[i];
-            return true;
-         }
+         return false;
+      }
+      value = value * 10 + (uint32_t)(s.data[i] - '0');
+      if (value > UINT16_MAX)
+      {
+         return false;
       }
    }
-
-   return false;
+   port->some = s.length > 0;
+   port->value = (uint16_t)value;
+   return true;
 }
 
-static struct Slice parse_authority(
-    const struct Slice tail,
-    uint32_t *tail_index,
-    char *unit)
+/*
+   authority   = [ userinfo "@" ] host [ ":" port ]
+   userinfo    = *( unreserved / pct-encoded / sub-delims / ":" )
+   host        = IP-literal / IPv4address / reg-name
+   IP-literal  = "[" ( IPv6address / IPvFuture  ) "]"
+   reg-name    = *( unreserved / pct-encoded / sub-delims )
+*/
+static enum URIParseError parse_authority(struct Slice s, struct Authority* a)
 {
-   /*
-      The authority component is preceded by a double slash ("//") and is
-      terminated by the next slash ("/"), question mark ("?"), or number
-      sign ("#") character, or by the end of the URI.
-
-   */
-
-   if (!slice_index_of_any(tail, slice_construct0("/?#"), tail_index, unit))
+   a->user_info = option_slice_none();
+   const struct OptionU64 at = slice_index_of_cstr(s, "@");
+   if (at.some)
    {
-      *tail_index = tail.length;
-   }
-
-   const struct Slice authority = slice_construct(tail.data, *tail_index);
-   return authority;
-}
-
-struct Slice parse_path(const struct Slice tail, uint32_t *tail_index, char *unit)
-{
-   /*
-
-      The path is terminated
-      by the first question mark ("?") or number sign ("#") character, or
-      by the end of the URI.
-
-      If a URI contains an authority component, then the path component
-      must either be empty or begin with a slash ("/") character.  If a URI
-      does not contain an authority component, then the path cannot begin
-      with two slash characters ("//").
-
-      path          = path-abempty    ; begins with "/" or is empty
-                  / path-absolute   ; begins with "/" but not "//"
-                  / path-noscheme   ; begins with a non-colon segment
-                  / path-rootless   ; begins with a segment
-                  / path-empty      ; zero characters
-   */
-
-   if (!slice_index_of_any(tail, slice_construct0("?#"), tail_index, unit))
-   {
-      if (tail.length == 0)
+      a->user_info = option_slice_some(slice_take(s, at.value));
+      if (!valid_chars(a->user_info.value, ":"))
       {
-         return slice_construct0("");
+         return URI_PARSE_ERR_USER_INFO;
       }
-      else
+      s = slice_drop(s, at.value + 1);
+   }
+
+   uint64_t host_end;
+   if (s.length > 0 && s.data[0] == '[')
+   {
+      const struct OptionU64 close = slice_index_of_cstr(s, "]");
+      if (!close.some)
       {
-         *tail_index = 0;
-         return tail;
+         return URI_PARSE_ERR_HOST;
       }
-   }
-
-   const struct Slice path = slice_construct(tail.data, *tail_index);
-   return path;
-}
-
-struct Slice parse_query(const struct Slice tail, uint32_t *tail_index, char *unit)
-{
-   /*
-      The query component is indicated by the first question
-      mark ("?") character and terminated by a number sign ("#") character
-      or by the end of the URI.
-   */
-
-   uint32_t number_sign_index = 0;
-   if (!slice_index_of_any(tail, slice_construct0("#"), &number_sign_index, unit))
-   {
-      *tail_index = tail.length;
-   }
-   else
-   {
-      *tail_index = number_sign_index;
-   }
-
-   const struct Slice query = slice_construct(tail.data, *tail_index);
-   return query;
-}
-
-struct URIComponents structure_uri_components(
-    struct Slice supposed_uri)
-{
-
-   struct URIComponents components = {.tail = supposed_uri, 0};
-
-   uint32_t i = 0;
-   const struct OptionSlice scheme_opt = parse_scheme(components.tail, &i);
-   if (!scheme_opt.some)
-   {
-      abort();
-   }
-
-   components.scheme = scheme_opt;
-
-   const struct Slice scheme = scheme_opt.value;
-
-   uint32_t tail_index = i + 1;
-   assert(tail_index <= components.tail.length);
-
-   components.tail = slice_drop(components.tail, tail_index);
-
-   char delimiter = 0;
-   struct OptionSlice authority;
-   if (has_authority(components.tail))
-   {
-      components.tail = slice_drop(components.tail, 2);
-      authority = option_slice_some(parse_authority(components.tail, &tail_index, &delimiter));
-      components.tail = slice_drop(components.tail, tail_index);
-   }
-   else
-   {
-      authority = option_slice_none();
-   }
-
-   components.authority = authority;
-
-   /*
-      When authority is present, the path must
-      either be empty or begin with a slash ("/") character.  When
-      authority is not present, the path cannot begin with two slash
-      characters ("//").
-   */
-
-   
-
-   if (components.authority.some)
-   {
-      struct Slice path = parse_path(components.tail, &tail_index, &delimiter);
-      if (path.length == 0 || path.data[0] == '/')
+      const struct Slice inner = slice_subslice(s, 1, close.value);
+      const bool future = inner.length > 0 && (inner.data[0] == 'v' || inner.data[0] == 'V');
+      if (future ? !valid_ipvfuture(inner) : !valid_ipv6(inner))
       {
-         components.path = option_slice_some(path);
+         return URI_PARSE_ERR_HOST;
       }
-      else
+      host_end = close.value + 1;
+      if (host_end < s.length && s.data[host_end] != ':')
       {
-         components.path = option_slice_none();
+         return URI_PARSE_ERR_HOST;
       }
    }
    else
    {
-      if (components.tail.length >= 2 && components.tail.data[0] == '/' && components.tail.data[1] == '/') {
-         abort();
+      host_end = span_until(s, 0, ":");
+      if (!valid_chars(slice_take(s, host_end), ""))
+      {
+         return URI_PARSE_ERR_HOST;
       }
-      struct Slice path = parse_path(components.tail, &tail_index, &delimiter);
-      components.path = option_slice_some(path);
    }
+   a->host = slice_take(s, host_end);
 
-   components.tail = slice_drop(components.tail, tail_index);
-
-   const bool has_query = delimiter == '?';
-   if (has_query)
+   a->port.some = false;
+   if (host_end < s.length && !parse_port(slice_drop(s, host_end + 1), &a->port))
    {
-      delimiter = 0;
-      components.tail = slice_drop(components.tail, 1);
-      const struct Slice query = parse_query(components.tail, &tail_index, &delimiter);
-      components.query = option_slice_some(query);
-      components.tail = slice_drop(components.tail, tail_index);
+      return URI_PARSE_ERR_PORT;
    }
+   return URI_PARSE_OK;
+}
 
-   const bool has_fragment = delimiter == '#';
-   if (has_fragment)
+/*
+   URI       = scheme ":" hier-part [ "?" query ] [ "#" fragment ]
+   pchar     = unreserved / pct-encoded / sub-delims / ":" / "@"
+   segment   = *pchar
+   query     = *( pchar / "/" / "?" )
+   fragment  = *( pchar / "/" / "?" )
+
+   The split guarantees the path rules: after an authority the path is empty
+   or starts with "/"; without one it cannot start with "//".
+*/
+enum URIParseError uri_parse(const struct Slice text, struct URI* uri)
+{
+   struct URIComponents c;
+   if (!split_components(text, &c) || !valid_scheme(c.scheme))
    {
-      components.tail = slice_drop(components.tail, 1);
-      const struct Slice fragment = components.tail;
-      components.fragment = option_slice_some(fragment);
-      components.tail = slice_drop(components.tail, components.tail.length);
+      return URI_PARSE_ERR_SCHEME;
    }
 
-   return components;
+   struct URI result = {.scheme = c.scheme, .path = c.path, .query = c.query, .fragment = c.fragment};
+
+   result.authority.some = c.authority.some;
+   if (c.authority.some)
+   {
+      const enum URIParseError err = parse_authority(c.authority.value, &result.authority.value);
+      if (err != URI_PARSE_OK)
+      {
+         return err;
+      }
+   }
+
+   if (!valid_chars(c.path, ":@/"))
+   {
+      return URI_PARSE_ERR_PATH;
+   }
+   if (c.query.some && !valid_chars(c.query.value, ":@/?"))
+   {
+      return URI_PARSE_ERR_QUERY;
+   }
+   if (c.fragment.some && !valid_chars(c.fragment.value, ":@/?"))
+   {
+      return URI_PARSE_ERR_FRAGMENT;
+   }
+
+   *uri = result;
+   return URI_PARSE_OK;
 }

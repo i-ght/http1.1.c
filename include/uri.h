@@ -47,47 +47,43 @@ The following are two example URIs and their component parts:
 
 #include "slice.h"
 
-typedef uint16_t u16;
-
 enum URIParseError
 {
-    ERRONEOUS_SCHEME,
-    ERRONEOUS_PATH
+    URI_PARSE_OK = 0,
+    URI_PARSE_ERR_SCHEME,
+    URI_PARSE_ERR_USER_INFO,
+    URI_PARSE_ERR_HOST,
+    URI_PARSE_ERR_PORT,
+    URI_PARSE_ERR_PATH,
+    URI_PARSE_ERR_QUERY,
+    URI_PARSE_ERR_FRAGMENT
 };
 
+/* authority = [ userinfo "@" ] host [ ":" port ] */
 struct Authority
 {
-    struct Slice host;
-    u16 port;
-    struct Slice user_info;
+    struct OptionSlice user_info;
+    struct Slice host; /* IP-literal keeps its brackets, e.g. "[::1]" */
+    struct OptionU16 port; /* none when absent or empty ("host:") */
 };
 
 struct AuthorityOption
 {
-   bool some;
-   struct Authority value;
+    bool some;
+    struct Authority value;
 };
 
+/* All slices point into the parsed text. */
 struct URI
 {
-   struct Slice scheme;
-   struct AuthorityOption authority;
-   struct Slice path;
-   struct OptionSlice query;
-   struct OptionSlice fragment;
+    struct Slice scheme;
+    struct AuthorityOption authority;
+    struct Slice path;
+    struct OptionSlice query;
+    struct OptionSlice fragment;
 };
 
-struct URIComponents
-{
-   struct Slice tail;
-   struct OptionSlice scheme;
-   struct OptionSlice authority;
-   struct OptionSlice path;
-   struct OptionSlice query;
-   struct OptionSlice fragment;
-};
-
-struct URIComponents structure_uri_components(
-    struct Slice supposed_uri);
+/* Parses an absolute URI (RFC 3986 section 3). uri is only written on URI_PARSE_OK. */
+enum URIParseError uri_parse(struct Slice text, struct URI* uri);
 
 #endif
