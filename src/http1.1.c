@@ -6,9 +6,20 @@
 
 enum
 {
-    DEFAULT_PORT = 80,
+    HTTP_PORT = 80,
+    HTTPS_PORT = 443,
     HEAD_MAX = 64 * 1024
 };
+
+static bool is_https(const struct URI* uri)
+{
+    return slice_equal_ignore_case_cstr(uri->scheme, "https");
+}
+
+static uint16_t default_port(const struct URI* uri)
+{
+    return is_https(uri) ? HTTPS_PORT : HTTP_PORT;
+}
 
 static bool is_digit(const char c) { return c >= '0' && c <= '9'; }
 
@@ -99,7 +110,8 @@ struct HttpRequest http_req_construct(const char* method, const struct URI uri, 
         .connect_timeout = connect_timeout,
         .io_timeout = 0,
         .auto_redirect = true,
-        .max_redirects = 10};
+        .max_redirects = 10,
+        .tls = NULL};
     return req;
 }
 
@@ -215,6 +227,8 @@ static enum HttpConnectionError socket_error(const enum SocketError err)
     case SOCKET_ERR_RESOLVE: return HTTP_CONNECT_RESOLVE_ERR;
     case SOCKET_ERR_TIMEOUT: return HTTP_CONNECT_TIMEOUT_ERR;
     case SOCKET_ERR_ALLOC: return HTTP_CONNECT_ALLOC_ERR;
+    case SOCKET_ERR_TLS: return HTTP_CONNECT_TLS_ERR;
+    case SOCKET_ERR_TLS_VERIFY: return HTTP_CONNECT_TLS_VERIFY_ERR;
     default: return HTTP_CONNECT_IO_ERR;
     }
 }
@@ -222,9 +236,14 @@ static enum HttpConnectionError socket_error(const enum SocketError err)
 enum HttpConnectionError http_connect(struct HttpConnection* connection)
 {
     const struct HttpRequest* req = connection->req;
-    if (!slice_equal_ignore_case_cstr(connection->uri.scheme, "http") || !connection->uri.authority.some)
+    const bool https = is_https(&connection->uri);
+    if ((!https && !slice_equal_ignore_case_cstr(connection->uri.scheme, "http")) || !connection->uri.authority.some)
     {
         return HTTP_CONNECT_URI_ERR;
+    }
+    if (https && req->tls == NULL)
+    {
+        return HTTP_CONNECT_TLS_ERR;
     }
     connection->authority = connection->uri.authority.value;
 
@@ -244,9 +263,14 @@ enum HttpConnectionError http_connect(struct HttpConnection* connection)
     }
 
     const struct OptionU16 port = connection->authority.port;
-    return socket_error(socket_connect(
-        &connection->socket, host, port.some ? port.value : DEFAULT_PORT,
-        req->connect_timeout, req->io_timeout));
+    enum SocketError err = socket_connect(
+        &connection->socket, host, port.some ? port.value : default_port(&connection->uri),
+        req->connect_timeout, req->io_timeout);
+    if (err == SOCKET_OK && https)
+    {
+        err = socket_start_tls(&connection->socket, req->tls, host);
+    }
+    return socket_error(err);
 }
 
 static bool put(struct Bytes* bytes, const struct Slice s)
@@ -299,7 +323,7 @@ static bool format_request(const struct HttpConnection* connection, struct Bytes
     if (connection->redirects > 0 || !http_headers_find(&req->headers, "Host").some)
     {
         ok = ok && put_cstr(out, "Host: ") && put(out, authority.host);
-        if (authority.port.some && authority.port.value != DEFAULT_PORT)
+        if (authority.port.some && authority.port.value != default_port(uri))
         {
             char port[8];
             snprintf(port, sizeof port, ":%u", authority.port.value);
@@ -527,9 +551,9 @@ enum HttpConnectionError http_recv_body(struct HttpConnection* connection)
         : socket_error(err);
 }
 
-static uint16_t effective_port(const struct Authority* a)
+static uint16_t effective_port(const struct URI* uri)
 {
-    return a->port.some ? a->port.value : DEFAULT_PORT;
+    return uri->authority.value.port.some ? uri->authority.value.port.value : default_port(uri);
 }
 
 /* RFC 6454 origin: scheme, host, port. */
@@ -538,7 +562,7 @@ static bool same_origin(const struct URI* a, const struct URI* b)
     return a->authority.some && b->authority.some &&
            slice_equal_ignore_case(a->scheme, b->scheme) &&
            slice_equal_ignore_case(a->authority.value.host, b->authority.value.host) &&
-           effective_port(&a->authority.value) == effective_port(&b->authority.value);
+           effective_port(a) == effective_port(b);
 }
 
 /*

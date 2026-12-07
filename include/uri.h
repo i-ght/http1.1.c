@@ -103,4 +103,15 @@ enum URIParseError uri_resolve(
     struct Bytes* out,
     struct URI* target);
 
+/*
+   Syntax- and scheme-based normalization (sections 6.2.2, 6.2.3), appended to
+   out the same way as uri_resolve:
+     - lowercase scheme and host, uppercase percent-encoding hex
+     - decode percent-encoded unreserved characters
+     - remove dot segments
+     - http/https/ws/wss: drop the default port, empty path becomes "/"
+   Two URIs are equivalent (6.2) when their normalized texts are equal.
+*/
+enum URIParseError uri_normalize(const struct URI* uri, struct Bytes* out, struct URI* target);
+
 #endif

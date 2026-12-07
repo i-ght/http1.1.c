@@ -13,6 +13,13 @@
 
 #include "http1.1.h"
 #include "socket.h"
+#include "tls_mbedtls.h"
+
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/net_sockets.h>
+#include <mbedtls/ssl.h>
+#include <psa/crypto.h>
 #include "uri.h"
 #include "vec.h"
 
@@ -181,6 +188,50 @@ static void test_uri(void)
    assert(uri_resolve(&base, &ref, &text, &target) == URI_PARSE_OK);
    assert(slice_equal_cstr(slice_construct(text.slice.data, text.writ), "http://h:8080/x"));
    assert(target.authority.value.port.value == 8080 && slice_equal_cstr(target.path, "/x"));
+   Bytes_destruct(&text);
+
+   /* Resolution can't turn a path into an authority. */
+   assert(uri_parse(slice_construct0("a:/b/c"), &base) == URI_PARSE_OK);
+   assert(uri_parse_reference(slice_construct0("..//d"), &ref) == URI_PARSE_OK);
+   text = Bytes_construct(heap_allocator);
+   assert(uri_resolve(&base, &ref, &text, &target) == URI_PARSE_OK);
+   assert(slice_equal_cstr(slice_construct(text.slice.data, text.writ), "a:/.//d"));
+   assert(!target.authority.some && slice_equal_cstr(target.path, "/.//d"));
+
+   /* RFC 3986 6.2.2 / 6.2.3 normalization. */
+   const char* const normal[][2] = {
+      {"HTTP://www.Example.COM:80/a/./b/../c/%7euser/%2fx?%7e=%3d#%7E",
+       "http://www.example.com/a/c/~user/%2Fx?~=%3D#~"},
+      {"http://example.com", "http://example.com/"},
+      {"http://example.com:", "http://example.com/"},
+      {"https://h:443", "https://h/"},
+      {"https://h:80/", "https://h:80/"},
+      {"http://User%7e@H%41ST:8080/%2e%2E/x", "http://User~@hast:8080/x"},
+      {"http://[2001:DB8::A]/", "http://[2001:db8::a]/"},
+      {"mailto:Joe@Example.COM", "mailto:Joe@Example.COM"},
+      {"foo://h", "foo://h"},
+      {"foo:a/./b/../c", "foo:a/c"},
+      {"a:/.//b", "a:/.//b"},
+      {"http://a/b/c/./../../g", "http://a/g"},
+   };
+   for (size_t i = 0; i < sizeof normal / sizeof normal[0]; i++)
+   {
+      struct URI uri;
+      text.writ = 0;
+      assert(uri_parse(slice_construct0(normal[i][0]), &uri) == URI_PARSE_OK);
+      assert(uri_normalize(&uri, &text, &target) == URI_PARSE_OK);
+      if (!slice_equal_cstr(slice_construct(text.slice.data, text.writ), normal[i][1]))
+      {
+         fprintf(stderr, "normalize %s: got %.*s\n", normal[i][0], (int)text.writ, text.slice.data);
+         assert(false);
+      }
+      /* Idempotent. */
+      struct Bytes again = Bytes_construct(heap_allocator);
+      struct URI twice;
+      assert(uri_normalize(&target, &again, &twice) == URI_PARSE_OK);
+      assert(slice_equal(slice_construct(again.slice.data, again.writ), slice_construct(text.slice.data, text.writ)));
+      Bytes_destruct(&again);
+   }
    Bytes_destruct(&text);
 
 }
@@ -619,11 +670,13 @@ static void test_http(void)
 
    test_redirects();
 
-   /* Not http://. */
+   /* Unsupported scheme; https without a TLS engine. */
    {
-      const struct HttpRequest req = http_req_construct_cstr("GET", "https://example.com/", Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      struct HttpRequest req = http_req_construct_cstr("GET", "ftp://example.com/", Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
       struct HttpResponse res;
       assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_URI_ERR);
+      req = http_req_construct_cstr("GET", "https://example.com/", Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_TLS_ERR);
    }
 
    /* Nothing listening. */
@@ -688,8 +741,229 @@ static void test_socket(void)
    Bytes_destruct(&bytes);
 }
 
+/* Self-signed, CN/SAN = localhost, P-256, valid 100 years. Test use only. */
+static const char TEST_CERT[] =
+   "-----BEGIN CERTIFICATE-----\n"
+   "MIIBlDCCATugAwIBAgIUNyCJNWExFl1YeDtz1GCkrjd0zSIwCgYIKoZIzj0EAwIw\n"
+   "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNzE1MTA1NVoYDzIxMjYxMTEz\n"
+   "MTUxMDU1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\n"
+   "PQMBBwNCAASCDY0K5Uhjg8GBB/Qd31+tgV8807mzz5SO9TwlIKNawAWFtg08Qjfe\n"
+   "jd5dq2NAd/MQAn3Ja3+G8JLF1wIfrsY6o2kwZzAdBgNVHQ4EFgQUVCzFW6fNPBXk\n"
+   "rswOMPurP7jvHh4wHwYDVR0jBBgwFoAUVCzFW6fNPBXkrswOMPurP7jvHh4wDwYD\n"
+   "VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID\n"
+   "RwAwRAIgGjmei9xhJdhyA1qhdnFJkm2aDJlubp2sGttVdl/YzEICIAV8DWhau6S2\n"
+   "oOC0miHEKnqLpKABBIClcZB8l44flKjt\n"
+   "-----END CERTIFICATE-----\n";
+
+static const char TEST_KEY[] =
+   "-----BEGIN PRIVATE KEY-----\n"
+   "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgXEspNuqzI+xqaZz3\n"
+   "33xEnX5SFRY4pZcwPUcdAutrzpWhRANCAASCDY0K5Uhjg8GBB/Qd31+tgV8807mz\n"
+   "z5SO9TwlIKNawAWFtg08Qjfejd5dq2NAd/MQAn3Ja3+G8JLF1wIfrsY6\n"
+   "-----END PRIVATE KEY-----\n";
+
+/*
+   Forks an mbedTLS server on 127.0.0.1 for one connection. Exits 0 iff the
+   handshake succeeded and the request equals expected_fmt (%u = port);
+   2 if the handshake failed (e.g. the client rejected the certificate).
+*/
+static pid_t serve_tls(const char* expected_fmt, const char* response, unsigned* port)
+{
+   const int listener = socket(AF_INET, SOCK_STREAM, 0);
+   struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+   socklen_t len = sizeof addr;
+   assert(bind(listener, (struct sockaddr*)&addr, sizeof addr) == 0);
+   assert(listen(listener, 1) == 0);
+   assert(getsockname(listener, (struct sockaddr*)&addr, &len) == 0);
+   *port = ntohs(addr.sin_port);
+
+   const pid_t pid = fork();
+   assert(pid >= 0);
+   if (pid != 0)
+   {
+      close(listener);
+      return pid;
+   }
+
+   char expected[1024];
+   snprintf(expected, sizeof expected, expected_fmt, *port);
+
+   mbedtls_ssl_config config;
+   mbedtls_ssl_context ssl;
+   mbedtls_x509_crt cert;
+   mbedtls_pk_context key;
+   mbedtls_entropy_context entropy;
+   mbedtls_ctr_drbg_context drbg;
+   mbedtls_ssl_config_init(&config);
+   mbedtls_ssl_init(&ssl);
+   mbedtls_x509_crt_init(&cert);
+   mbedtls_pk_init(&key);
+   mbedtls_entropy_init(&entropy);
+   mbedtls_ctr_drbg_init(&drbg);
+
+   assert(psa_crypto_init() == PSA_SUCCESS);
+   assert(mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, NULL, 0) == 0);
+   assert(mbedtls_x509_crt_parse(&cert, (const unsigned char*)TEST_CERT, sizeof TEST_CERT) == 0);
+   assert(mbedtls_pk_parse_key(&key, (const unsigned char*)TEST_KEY, sizeof TEST_KEY, NULL, 0,
+                               mbedtls_ctr_drbg_random, &drbg) == 0);
+   assert(mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                      MBEDTLS_SSL_PRESET_DEFAULT) == 0);
+   mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &drbg);
+   assert(mbedtls_ssl_conf_own_cert(&config, &cert, &key) == 0);
+   assert(mbedtls_ssl_setup(&ssl, &config) == 0);
+
+   mbedtls_net_context net = {.fd = accept(listener, NULL, NULL)};
+   mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, NULL);
+   if (mbedtls_ssl_handshake(&ssl) != 0)
+   {
+      _exit(2);
+   }
+
+   char request[4096];
+   size_t n = 0;
+   while (n < sizeof request - 1 && !(n >= 4 && memcmp(request + n - 4, "\r\n\r\n", 4) == 0))
+   {
+      const int k = mbedtls_ssl_read(&ssl, (unsigned char*)request + n, 1);
+      if (k <= 0)
+      {
+         break;
+      }
+      n += (size_t)k;
+   }
+   request[n] = '\0';
+
+   for (size_t sent = 0, total = strlen(response); sent < total;)
+   {
+      const int k = mbedtls_ssl_write(&ssl, (const unsigned char*)response + sent, total - sent);
+      if (k <= 0)
+      {
+         break;
+      }
+      sent += (size_t)k;
+   }
+   mbedtls_ssl_close_notify(&ssl);
+   close(net.fd);
+   if (strcmp(request, expected) != 0)
+   {
+      fprintf(stderr, "tls server: expected\n%s\ngot\n%s\n", expected, request);
+      _exit(1);
+   }
+   _exit(0);
+}
+
+static int served_status(const pid_t pid)
+{
+   int status;
+   assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+   return WEXITSTATUS(status);
+}
+
+static void test_tls(void)
+{
+   /* The engine takes a CA file; write the test cert to one. */
+   char ca_path[] = "/tmp/http1.1-test-ca-XXXXXX";
+   const int ca_fd = mkstemp(ca_path);
+   assert(ca_fd >= 0 && write(ca_fd, TEST_CERT, sizeof TEST_CERT - 1) == (ssize_t)(sizeof TEST_CERT - 1));
+   close(ca_fd);
+   struct TlsMbedtls* trusted = tls_mbedtls_create(ca_path);
+   unlink(ca_path);
+   assert(trusted != NULL);
+   const struct TlsEngine engine = tls_mbedtls_engine(trusted);
+   assert(tls_mbedtls_create("/nonexistent/ca.pem") == NULL);
+
+   char uri[128];
+   struct HttpResponse res;
+
+   /* GET over TLS; Host omits the port only when it's 443. */
+   {
+      unsigned port;
+      const pid_t pid = serve_tls(
+         "GET /secure?x=1 HTTP/1.1\r\nHost: localhost:%u\r\nConnection: close\r\n\r\n",
+         "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret", &port);
+      snprintf(uri, sizeof uri, "https://localhost:%u/secure?x=1", port);
+      struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      req.io_timeout = 2000;
+      req.tls = &engine;
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_OK);
+      assert(res.status.code == HTTP_STATUS_OK);
+      assert(Bytes_writ(&res.content) == 6 && memcmp(res.content.slice.data, "secret", 6) == 0);
+      http_response_destruct(&res);
+      assert(served_status(pid) == 0);
+   }
+
+   /* Body delimited by close (close_notify). */
+   {
+      unsigned port;
+      const pid_t pid = serve_tls(
+         "GET / HTTP/1.1\r\nHost: localhost:%u\r\nConnection: close\r\n\r\n",
+         "HTTP/1.1 200 OK\r\n\r\nuntil close_notify", &port);
+      snprintf(uri, sizeof uri, "https://localhost:%u", port);
+      struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      req.io_timeout = 2000;
+      req.tls = &engine;
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_OK);
+      assert(Bytes_writ(&res.content) == 18 && memcmp(res.content.slice.data, "until close_notify", 18) == 0);
+      http_response_destruct(&res);
+      assert(served_status(pid) == 0);
+   }
+
+   /* Hostname mismatch: the cert is for localhost, not 127.0.0.1. */
+   {
+      unsigned port;
+      const pid_t pid = serve_tls("", "", &port);
+      snprintf(uri, sizeof uri, "https://127.0.0.1:%u/", port);
+      struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      req.io_timeout = 2000;
+      req.tls = &engine;
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_TLS_VERIFY_ERR);
+      assert(served_status(pid) == 2);
+   }
+
+   /* Untrusted: the system bundle doesn't include the self-signed test cert. */
+   {
+      struct TlsMbedtls* system = tls_mbedtls_create(NULL);
+      assert(system != NULL);
+      const struct TlsEngine system_engine = tls_mbedtls_engine(system);
+      unsigned port;
+      const pid_t pid = serve_tls("", "", &port);
+      snprintf(uri, sizeof uri, "https://localhost:%u/", port);
+      struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      req.io_timeout = 2000;
+      req.tls = &system_engine;
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_TLS_VERIFY_ERR);
+      assert(served_status(pid) == 2);
+      tls_mbedtls_destroy(system);
+   }
+
+   /* http -> https redirect. */
+   {
+      unsigned tls_port;
+      const pid_t tls_pid = serve_tls(
+         "GET /upgraded HTTP/1.1\r\nHost: localhost:%u\r\nConnection: close\r\n\r\n",
+         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", &tls_port);
+      char redirect[256];
+      snprintf(redirect, sizeof redirect,
+               "HTTP/1.1 301 Moved Permanently\r\nLocation: https://localhost:%u/upgraded\r\nContent-Length: 0\r\n\r\n",
+               tls_port);
+      unsigned port;
+      const pid_t pid = serve(PLAIN_REQUEST, redirect, false, &port);
+      snprintf(uri, sizeof uri, "http://127.0.0.1:%u/", port);
+      struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      req.io_timeout = 2000;
+      req.tls = &engine;
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_OK);
+      assert(res.status.code == HTTP_STATUS_OK && Bytes_writ(&res.content) == 2);
+      http_response_destruct(&res);
+      assert_served(pid);
+      assert(served_status(tls_pid) == 0);
+   }
+
+   tls_mbedtls_destroy(trusted);
+}
+
 int main(void)
 {
+   test_tls();
    test_socket();
    test_status_line();
    test_http();

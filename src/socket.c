@@ -62,7 +62,7 @@ static int connect_with_timeout(const struct addrinfo* ai, const int timeout_ms)
 
 struct Socket socket_from_fd(const int fd, const int timeout_ms)
 {
-    struct Socket s = {.fd = fd, .timeout_ms = timeout_ms, .start = 0, .end = 0};
+    struct Socket s = {.fd = fd, .timeout_ms = timeout_ms, .start = 0, .end = 0, .tls_session = NULL};
     return s;
 }
 
@@ -111,6 +111,11 @@ enum SocketError socket_connect(
 
 void socket_close(struct Socket* s)
 {
+    if (s->tls_session != NULL)
+    {
+        s->tls.session_free(s->tls_session);
+        s->tls_session = NULL;
+    }
     if (s->fd >= 0)
     {
         const int saved_errno = errno;
@@ -143,8 +148,92 @@ static enum SocketError wait_for(const struct Socket* s, const short events)
     return SOCKET_OK;
 }
 
+static enum SocketError tls_error(const enum TlsStatus status)
+{
+    return status == TLS_ERR_VERIFY ? SOCKET_ERR_TLS_VERIFY : SOCKET_ERR_TLS;
+}
+
+/* TLS wants the fd readable/writable before it can make progress. */
+static enum SocketError tls_wait(const struct Socket* s, const enum TlsStatus status)
+{
+    return wait_for(s, status == TLS_WANT_READ ? POLLIN : POLLOUT);
+}
+
+enum SocketError socket_start_tls(struct Socket* s, const struct TlsEngine* engine, const struct Slice host)
+{
+    assert(s->tls_session == NULL);
+    if (host.length == 0 || host.length >= HOST_MAX)
+    {
+        return SOCKET_ERR_TLS_VERIFY;
+    }
+    char host_cstr[HOST_MAX];
+    memcpy(host_cstr, host.data, host.length);
+    host_cstr[host.length] = '\0';
+
+    /* Sessions run non-blocking; waits go through poll so timeouts apply. */
+    const int flags = fcntl(s->fd, F_GETFL);
+    if (flags < 0 || fcntl(s->fd, F_SETFL, flags | O_NONBLOCK) < 0)
+    {
+        return SOCKET_ERR_IO;
+    }
+
+    s->tls = *engine;
+    s->tls_session = engine->session_new(engine->ctx, s->fd, host_cstr);
+    if (s->tls_session == NULL)
+    {
+        return SOCKET_ERR_TLS;
+    }
+
+    for (;;)
+    {
+        const enum TlsStatus status = s->tls.handshake(s->tls_session);
+        if (status == TLS_OK)
+        {
+            return SOCKET_OK;
+        }
+        if (status != TLS_WANT_READ && status != TLS_WANT_WRITE)
+        {
+            return tls_error(status);
+        }
+        const enum SocketError err = tls_wait(s, status);
+        if (err != SOCKET_OK)
+        {
+            return err;
+        }
+    }
+}
+
+static enum SocketError tls_send_all(struct Socket* s, const struct Slice data)
+{
+    uint64_t sent = 0;
+    while (sent < data.length)
+    {
+        size_t n;
+        const enum TlsStatus status = s->tls.write(s->tls_session, data.data + sent, data.length - sent, &n);
+        if (status == TLS_OK)
+        {
+            sent += n;
+            continue;
+        }
+        if (status != TLS_WANT_READ && status != TLS_WANT_WRITE)
+        {
+            return status == TLS_CLOSED ? SOCKET_ERR_CLOSED : tls_error(status);
+        }
+        const enum SocketError err = tls_wait(s, status);
+        if (err != SOCKET_OK)
+        {
+            return err;
+        }
+    }
+    return SOCKET_OK;
+}
+
 enum SocketError socket_send_all(struct Socket* s, const struct Slice data)
 {
+    if (s->tls_session != NULL)
+    {
+        return tls_send_all(s, data);
+    }
     uint64_t sent = 0;
     while (sent < data.length)
     {
@@ -175,6 +264,32 @@ static enum SocketError fill(struct Socket* s, bool* closed)
         return SOCKET_OK;
     }
     s->start = s->end = 0;
+
+    /* TLS: read first, since the engine may already hold decrypted bytes. */
+    while (s->tls_session != NULL)
+    {
+        size_t n;
+        const enum TlsStatus status = s->tls.read(s->tls_session, s->buffer, sizeof s->buffer, &n);
+        if (status == TLS_OK)
+        {
+            s->end = n;
+            return SOCKET_OK;
+        }
+        if (status == TLS_CLOSED)
+        {
+            *closed = true;
+            return SOCKET_OK;
+        }
+        if (status != TLS_WANT_READ && status != TLS_WANT_WRITE)
+        {
+            return tls_error(status);
+        }
+        const enum SocketError err = tls_wait(s, status);
+        if (err != SOCKET_OK)
+        {
+            return err;
+        }
+    }
 
     for (;;)
     {

@@ -529,6 +529,27 @@ static bool put_authority(struct Bytes* out, const struct Authority* a)
    return ok;
 }
 
+/*
+   Without an authority, a path starting with "//" would re-parse as one.
+   Prefix "/." to keep it a path (RFC 3986 errata 4005).
+*/
+static bool guard_path(struct Bytes* out, const size_t path_start)
+{
+   const struct Slice path = slice_drop(slice_construct(out->slice.data, out->writ), path_start);
+   if (!slice_starts_with_cstr(path, "//"))
+   {
+      return true;
+   }
+   if (!put_cstr(out, "/."))
+   {
+      return false;
+   }
+   char* data = (char*)out->slice.data;
+   memmove(data + path_start + 2, data + path_start, out->writ - 2 - path_start);
+   memcpy(data + path_start, "/.", 2);
+   return true;
+}
+
 /* 5.2.2. Transform References (strict), recomposed per 5.3. */
 enum URIParseError uri_resolve(
     const struct URI* base,
@@ -556,6 +577,7 @@ enum URIParseError uri_resolve(
       ok = ok && put_authority(out, &authority_from->authority.value);
    }
 
+   const size_t path_start = out->writ;
    if (authority_from == ref)
    {
       ok = ok && remove_dot_segments(ref->path, out);
@@ -576,6 +598,10 @@ enum URIParseError uri_resolve(
    {
       ok = ok && merge(base, ref->path, out);
    }
+   if (!authority_from->authority.some)
+   {
+      ok = ok && guard_path(out, path_start);
+   }
 
    if (query.some)
    {
@@ -584,6 +610,122 @@ enum URIParseError uri_resolve(
    if (ref->fragment.some)
    {
       ok = ok && put_cstr(out, "#") && put(out, ref->fragment.value);
+   }
+
+   if (!ok)
+   {
+      out->writ = origin;
+      return URI_PARSE_ERR_ALLOC;
+   }
+   return uri_parse(slice_construct(out->slice.data + origin, out->writ - origin), target);
+}
+
+static char to_lower(const char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
+static char to_upper(const char c) { return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c; }
+
+static int hex_value(const char c)
+{
+   return is_digit(c) ? c - '0' : to_lower(c) - 'a' + 10;
+}
+
+static bool put_char(struct Bytes* out, const char c)
+{
+   return Bytes_write(out, (const uint8_t*)&c, 1) == OK;
+}
+
+/*
+   6.2.2.1 / 6.2.2.2: decode percent-encoded unreserved characters, uppercase
+   the hex of the rest. lower also lowercases everything else (scheme, host).
+   s must already be valid (parsed).
+*/
+static bool put_normalized(struct Bytes* out, const struct Slice s, const bool lower)
+{
+   for (uint64_t i = 0; i < s.length; i++)
+   {
+      const char c = s.data[i];
+      bool ok;
+      if (c == '%')
+      {
+         const char decoded = (char)(hex_value(s.data[i + 1]) * 16 + hex_value(s.data[i + 2]));
+         ok = is_unreserved(decoded)
+            ? put_char(out, lower ? to_lower(decoded) : decoded)
+            : put_char(out, '%') && put_char(out, to_upper(s.data[i + 1])) && put_char(out, to_upper(s.data[i + 2]));
+         i += 2;
+      }
+      else
+      {
+         ok = put_char(out, lower ? to_lower(c) : c);
+      }
+      if (!ok)
+      {
+         return false;
+      }
+   }
+   return true;
+}
+
+/* 6.2.3: default ports of schemes this library knows. 0 = unknown. */
+static uint16_t default_port(const struct Slice scheme)
+{
+   if (slice_equal_ignore_case_cstr(scheme, "http") || slice_equal_ignore_case_cstr(scheme, "ws"))
+   {
+      return 80;
+   }
+   if (slice_equal_ignore_case_cstr(scheme, "https") || slice_equal_ignore_case_cstr(scheme, "wss"))
+   {
+      return 443;
+   }
+   return 0;
+}
+
+enum URIParseError uri_normalize(const struct URI* uri, struct Bytes* out, struct URI* target)
+{
+   assert(uri->scheme.length > 0);
+   const size_t origin = out->writ;
+   const uint16_t port = default_port(uri->scheme);
+
+   bool ok = put_normalized(out, uri->scheme, true) && put_cstr(out, ":");
+
+   if (uri->authority.some)
+   {
+      const struct Authority* a = &uri->authority.value;
+      ok = ok && put_cstr(out, "//");
+      if (a->user_info.some)
+      {
+         ok = ok && put_normalized(out, a->user_info.value, false) && put_cstr(out, "@");
+      }
+      ok = ok && put_normalized(out, a->host, true);
+      if (a->port.some && a->port.value != port)
+      {
+         char buffer[8];
+         snprintf(buffer, sizeof buffer, ":%u", a->port.value);
+         ok = ok && put_cstr(out, buffer);
+      }
+   }
+
+   /* 6.2.2.3: decode first, so "%2E%2E" is removed as "..". */
+   struct Bytes decoded = Bytes_construct(out->allocator);
+   ok = ok && put_normalized(&decoded, uri->path, false);
+   const size_t path_start = out->writ;
+   ok = ok && remove_dot_segments(slice_construct(decoded.slice.data, decoded.writ), out);
+   Bytes_destruct(&decoded);
+
+   if (uri->authority.some && port != 0 && out->writ == path_start)
+   {
+      ok = ok && put_cstr(out, "/");
+   }
+   if (!uri->authority.some)
+   {
+      ok = ok && guard_path(out, path_start);
+   }
+
+   if (uri->query.some)
+   {
+      ok = ok && put_cstr(out, "?") && put_normalized(out, uri->query.value, false);
+   }
+   if (uri->fragment.some)
+   {
+      ok = ok && put_cstr(out, "#") && put_normalized(out, uri->fragment.value, false);
    }
 
    if (!ok)

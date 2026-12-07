@@ -117,6 +117,7 @@ struct HttpRequest
     int io_timeout; /* per send/recv wait in milliseconds, <= 0 waits forever (the default) */
     bool auto_redirect; /* follow 301/302/303/307 in http_retrieve_response (default true) */
     unsigned max_redirects; /* default 10 */
+    const struct TlsEngine* tls; /* needed for https (e.g. tls_mbedtls_engine), default NULL */
 };
 
 struct HttpRequest http_req_construct(const char* method, const struct URI uri, struct Vec headers, int connect_timeout);
@@ -165,7 +166,8 @@ enum HttpConnectionError
     HTTP_CONNECT_ALLOC_ERR,
     HTTP_CONNECT_PROTOCOL_VIOLATION_ERR, /* see HttpConnection.violation */
     HTTP_CONNECT_REDIRECT_LIMIT_ERR, /* more than max_redirects */
-    /* HTTP_CONNECT_TLS_ERR */
+    HTTP_CONNECT_TLS_ERR, /* https without HttpRequest.tls, or handshake/record error */
+    HTTP_CONNECT_TLS_VERIFY_ERR, /* certificate or hostname verification failed */
 };
 
 struct HttpConnection

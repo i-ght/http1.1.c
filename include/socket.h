@@ -6,6 +6,7 @@
 
 #include "bytes.h"
 #include "slice.h"
+#include "tls.h"
 
 /*
    Blocking TCP socket with a read buffer, shaped for HTTP/1.1 framing:
@@ -26,7 +27,9 @@ enum SocketError
     SOCKET_ERR_TIMEOUT,
     SOCKET_ERR_CLOSED,  /* peer closed before the read was satisfied */
     SOCKET_ERR_LIMIT,   /* recv_until hit max without finding the delimiter */
-    SOCKET_ERR_ALLOC
+    SOCKET_ERR_ALLOC,
+    SOCKET_ERR_TLS,       /* handshake or record error */
+    SOCKET_ERR_TLS_VERIFY /* certificate or hostname verification failed */
 };
 
 struct Socket
@@ -34,6 +37,8 @@ struct Socket
     int fd; /* -1 when closed */
     int timeout_ms; /* per send/recv wait, <= 0 waits forever */
     size_t start, end; /* unread bytes are buffer[start, end) */
+    struct TlsEngine tls;
+    void* tls_session; /* NULL: plain TCP */
     char buffer[SOCKET_BUFFER_SIZE];
 };
 
@@ -48,6 +53,13 @@ enum SocketError socket_connect(
 /* Wraps an already connected fd (e.g. from accept or socketpair). */
 struct Socket socket_from_fd(int fd, int timeout_ms);
 
+/*
+   Runs a TLS handshake over the connected socket; every read and write after
+   this is encrypted. host (no brackets) is verified against the certificate.
+*/
+enum SocketError socket_start_tls(struct Socket* socket, const struct TlsEngine* engine, struct Slice host);
+
+/* Sends close_notify if TLS is on, then closes. */
 void socket_close(struct Socket* socket);
 
 enum SocketError socket_send_all(struct Socket* socket, struct Slice data);
