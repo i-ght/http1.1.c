@@ -6,32 +6,11 @@
 
 #include "bytes.h"
 
-static Code realloc_buffer(
-    const size_t required_space,
-    uint8_t** buffer)
-{
-    if (required_space > MAX_BUFFER_SIZE) {
-        return ERR;
-    }
-
-    char* tmp = 
-        realloc(
-            *buffer,
-            required_space
-        );
-    if (NULL == tmp) {
-        return ERR;
-    }
-    
-    *buffer = tmp;
-    return OK;
-
-}
-
-struct Bytes Bytes_construct(void)
+struct Bytes Bytes_construct(const struct Allocator allocator)
 {
     const struct Bytes bytes = {
         .writ = 0,
+        .allocator = allocator,
         .slice = {
             .data = NULL,
             .length = 0
@@ -45,12 +24,17 @@ static Code Bytes_realloc_buffer(
     struct Bytes* bytes,
     const size_t required_space)
 {
-    if (ERR == realloc_buffer(
-        required_space,
-        (uint8_t**)&bytes->slice.data
-    )) {
+    if (required_space > MAX_BUFFER_SIZE) {
         return ERR;
     }
+
+    const struct Allocator a = bytes->allocator;
+    char* tmp = a.resize(a.ctx, (char*)bytes->slice.data, bytes->slice.length, required_space);
+    if (NULL == tmp) {
+        return ERR;
+    }
+
+    bytes->slice.data = tmp;
 
     bytes->slice.length = required_space;
 
@@ -61,7 +45,8 @@ void Bytes_destruct(
     struct Bytes* bytes)
 {
     if (NULL != bytes->slice.data) {
-        free((char*)bytes->slice.data);
+        const struct Allocator a = bytes->allocator;
+        a.resize(a.ctx, (char*)bytes->slice.data, bytes->slice.length, 0);
         bytes->slice.data = NULL;
     }
 
@@ -112,6 +97,7 @@ Code Bytes_write(
             data,
             len
         );
+    (void)_;
     bytes->writ += len;
 
     return OK;

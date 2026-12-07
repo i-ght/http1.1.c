@@ -12,12 +12,13 @@ static size_t calc_unit_addr(
 
 }
 
-struct Vec Vec_construct(const size_t data_unit_size)
+struct Vec Vec_construct(const size_t data_unit_size, const struct Allocator allocator)
 {
     const struct Vec vec = {
         .unit_count = 0,
         .unit_size = data_unit_size,
-        .units = Bytes_construct()
+        .units = Bytes_construct(allocator),
+        .head = 0
     };
     return vec;
 }
@@ -51,7 +52,7 @@ void* Vec_get(
     const size_t i)
 {
     const size_t index = calc_unit_addr(vec, i);
-    void* address = (void*)&vec->units.data.bytes[index];
+    void* address = (void*)&vec->units.slice.data[index];
     return address;
 }
 
@@ -129,7 +130,7 @@ Code Vec_pop_front(
 
     if (value != NULL) {
         const void* head = Vec_get(vec, 0);
-        const void* _ = memmove(value, head, vec->unit_size);
+        memmove(value, head, vec->unit_size);
     }
 
     vec->head++;
@@ -138,16 +139,32 @@ Code Vec_pop_front(
     const size_t head_space = calc_head_space(vec);
     if (head_space >= 8192) {
         /* memmove dead head */
-        const void* _ =
-            memmove(
-                vec->units.data.bytes,
-                &vec->units.data.bytes[head_space],
-                head_space
-            );
-        vec->units.writ -= head_space;
+        const size_t live = vec->units.writ - head_space;
+        memmove(
+            (char*)vec->units.slice.data,
+            &vec->units.slice.data[head_space],
+            live
+        );
+        vec->units.writ = live;
         vec->head = 0;
         /* realloc/shrink? */
     }
     
+    return OK;
+}
+Code Vec_pop_back(
+    struct Vec* vec,
+    void* value)
+{
+    if (vec->unit_count == 0) {
+        return ERR;
+    }
+
+    if (value != NULL) {
+        memmove(value, Vec_get(vec, vec->unit_count - 1), vec->unit_size);
+    }
+
+    vec->unit_count--;
+    vec->units.writ -= vec->unit_size;
     return OK;
 }
