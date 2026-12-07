@@ -62,13 +62,19 @@ struct Authority
     struct Slice user_info;
 };
 
+struct AuthorityOption
+{
+   bool some;
+   struct Authority value;
+};
+
 struct URI
 {
    struct Slice scheme;
-   struct Authority authority;
+   struct AuthorityOption authority;
    struct Slice path;
-   struct Slice query;
-   struct Slice fragment;
+   struct OptionSlice query;
+   struct OptionSlice fragment;
 };
 
 struct URIComponents
