@@ -3,9 +3,12 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -20,6 +23,7 @@
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 #include <psa/crypto.h>
+#include <zlib.h>
 #include "uri.h"
 #include "vec.h"
 
@@ -358,6 +362,7 @@ struct Exchange
 {
    const char* expected_fmt;
    const char* response_fmt; /* NULL: say nothing, so the client times out */
+   size_t response_length;   /* > 0: response_fmt is binary, sent as-is */
 };
 
 /*
@@ -386,11 +391,18 @@ static pid_t serve_many(const struct Exchange* exchanges, const size_t count, co
    int mismatches = 0;
    for (size_t e = 0; e < count; e++)
    {
-      char expected[1024], response[1024];
+      static char expected[4096], response[16384];
       snprintf(expected, sizeof expected, exchanges[e].expected_fmt, *port);
-      if (exchanges[e].response_fmt != NULL)
+      size_t total = 0;
+      if (exchanges[e].response_length > 0)
       {
-         snprintf(response, sizeof response, exchanges[e].response_fmt, *port);
+         assert(exchanges[e].response_length <= sizeof response);
+         memcpy(response, exchanges[e].response_fmt, exchanges[e].response_length);
+         total = exchanges[e].response_length;
+      }
+      else if (exchanges[e].response_fmt != NULL)
+      {
+         total = (size_t)snprintf(response, sizeof response, exchanges[e].response_fmt, *port);
       }
 
       const int fd = accept(listener, NULL, NULL);
@@ -419,7 +431,6 @@ static pid_t serve_many(const struct Exchange* exchanges, const size_t count, co
       }
       const int one = 1;
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-      const size_t total = strlen(response);
       for (size_t sent = 0; sent < total;)
       {
          const ssize_t k = send(fd, response + sent, trickle ? 1 : total - sent, MSG_NOSIGNAL);
@@ -440,7 +451,7 @@ static pid_t serve_many(const struct Exchange* exchanges, const size_t count, co
 
 static pid_t serve(const char* expected_fmt, const char* response_fmt, const bool trickle, unsigned* port)
 {
-   const struct Exchange exchange = {expected_fmt, response_fmt};
+   const struct Exchange exchange = {expected_fmt, response_fmt, 0};
    return serve_many(&exchange, 1, trickle, port);
 }
 
@@ -452,7 +463,7 @@ static void assert_served(const pid_t pid)
 }
 
 static const char* const PLAIN_REQUEST =
-   "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n";
+   "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n";
 
 /* GET http://127.0.0.1:port/ expecting a protocol violation. */
 static void test_http_violation(const char* response, const enum ProtocolViolationKind expected)
@@ -464,9 +475,9 @@ static void test_http_violation(const char* response, const enum ProtocolViolati
    const struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
 
    struct HttpResponse res;
-   enum ProtocolViolationKind kind;
-   assert(http_retrieve_response(&req, heap_allocator, &res, &kind) == HTTP_CONNECT_PROTOCOL_VIOLATION_ERR);
-   assert(kind == expected);
+   struct HttpErrorDetail detail;
+   assert(http_retrieve_response(&req, heap_allocator, &res, &detail) == HTTP_CONNECT_PROTOCOL_VIOLATION_ERR);
+   assert(detail.violation == expected);
    assert_served(pid);
 }
 
@@ -475,7 +486,7 @@ static void test_http_get(const struct Allocator allocator)
 {
    unsigned port;
    const pid_t pid = serve(
-      "GET /a/b?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+      "GET /a/b?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/plain\r\n"
       "content-length:5\r\n"
@@ -525,12 +536,12 @@ static void test_redirects(void)
    /* Relative redirects on one server: 301 to an absolute path, then 303 to a relative path. */
    {
       const struct Exchange exchanges[] = {
-         {"GET /a/start HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
-          "HTTP/1.1 301 Moved Permanently\r\nLocation: /b/next?x=1\r\nContent-Length: 5\r\n\r\nmoved"},
-         {"GET /b/next?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
-          "HTTP/1.1 303 See Other\r\nLocation: ../c/./final\r\n\r\n"},
-         {"GET /c/final HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
-          "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone"},
+         {"GET /a/start HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 301 Moved Permanently\r\nLocation: /b/next?x=1\r\nContent-Length: 5\r\n\r\nmoved", 0},
+         {"GET /b/next?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 303 See Other\r\nLocation: ../c/./final\r\n\r\n", 0},
+         {"GET /c/final HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone", 0},
       };
       unsigned port;
       const pid_t pid = serve_many(exchanges, 3, false, &port);
@@ -545,7 +556,7 @@ static void test_redirects(void)
    {
       unsigned to;
       const pid_t to_pid = serve(
-         "GET /landing HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+         "GET /landing HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false, &to);
       char location[256];
       snprintf(location, sizeof location,
@@ -553,7 +564,7 @@ static void test_redirects(void)
       unsigned from;
       const pid_t from_pid = serve(
          "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Basic eDp5\r\nAccept: */*\r\n"
-         "Cookie: a=b\r\nConnection: close\r\n\r\n",
+         "Cookie: a=b\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
          location, false, &from);
 
       struct Vec headers = Vec_construct(sizeof(struct HttpHeader), heap_allocator);
@@ -577,10 +588,10 @@ static void test_redirects(void)
    /* max_redirects = 1: the second redirect is an error. */
    {
       const struct Exchange exchanges[] = {
-         {"GET /1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
-          "HTTP/1.1 307 Temporary Redirect\r\nLocation: /2\r\nContent-Length: 0\r\n\r\n"},
-         {"GET /2 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
-          "HTTP/1.1 302 Found\r\nLocation: /3\r\nContent-Length: 0\r\n\r\n"},
+         {"GET /1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 307 Temporary Redirect\r\nLocation: /2\r\nContent-Length: 0\r\n\r\n", 0},
+         {"GET /2 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+          "HTTP/1.1 302 Found\r\nLocation: /3\r\nContent-Length: 0\r\n\r\n", 0},
       };
       unsigned port;
       const pid_t pid = serve_many(exchanges, 2, false, &port);
@@ -607,6 +618,217 @@ static void test_redirects(void)
 
    /* Unparsable Location. */
    test_http_violation("HTTP/1.1 302 Found\r\nLocation: http://[bad/\r\n\r\n", PROTOCOL_VIOLATION_INVALID_LOCATION);
+}
+
+/* GET http://127.0.0.1:port/ expecting success; returns the response. */
+static void get_ok(const char* response_text, const bool trickle, struct HttpResponse* res)
+{
+   unsigned port;
+   const pid_t pid = serve(PLAIN_REQUEST, response_text, trickle, &port);
+   char uri[64];
+   snprintf(uri, sizeof uri, "http://127.0.0.1:%u/", port);
+   struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+   req.io_timeout = 2000;
+   assert(http_retrieve_response(&req, heap_allocator, res, NULL) == HTTP_CONNECT_OK);
+   assert_served(pid);
+}
+
+static void assert_content(const struct HttpResponse* res, const char* expected)
+{
+   const size_t length = strlen(expected);
+   assert(Bytes_writ(&res->content) == length);
+   assert(length == 0 || memcmp(res->content.slice.data, expected, length) == 0);
+}
+
+static void test_chunked(void)
+{
+   struct HttpResponse res;
+
+   /* Extensions, uppercase hex, a trailer (folded), Content-Length ignored, trickled. */
+   get_ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 3\r\n\r\n"
+          "5\r\nhello\r\n"
+          "7;name=value;flag\r\n, world\r\n"
+          "A \r\n0123456789\r\n"
+          "000\r\n"
+          "X-Trailer: t1\r\n"
+          "X-Folded: a\r\n b\r\n"
+          "\r\n",
+          true, &res);
+   assert_content(&res, "hello, world0123456789");
+   assert(Vec_count(&res.headers) == 4);
+   const struct OptionSlice trailer = http_headers_find(&res.headers, "x-trailer");
+   assert(trailer.some && slice_equal_cstr(trailer.value, "t1"));
+   const struct OptionSlice folded = http_headers_find(&res.headers, "X-Folded");
+   assert(folded.some && slice_equal_cstr(folded.value, "a\r\n b"));
+   http_response_destruct(&res);
+
+   /* Empty body; "identity" entries are ignored. */
+   get_ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n", false, &res);
+   assert_content(&res, "");
+   http_response_destruct(&res);
+
+   /* A chunk bigger than the socket buffer. */
+   {
+      enum { BIG = 0x1400 };
+      static char text[BIG + 256];
+      int n = snprintf(text, sizeof text, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n", BIG);
+      memset(text + n, 'z', BIG);
+      strcpy(text + n + BIG, "\r\n0\r\n\r\n");
+      get_ok(text, false, &res);
+      assert(Bytes_writ(&res.content) == BIG && res.content.slice.data[BIG - 1] == 'z');
+      http_response_destruct(&res);
+   }
+
+   const char* const base = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+   const struct { const char* body; enum ProtocolViolationKind kind; } bad[] = {
+      {"zz\r\nhi\r\n0\r\n\r\n", PROTOCOL_VIOLATION_INVALID_CHUNK},
+      {";ext\r\n\r\n", PROTOCOL_VIOLATION_INVALID_CHUNK},
+      {"5 x\r\nhello\r\n0\r\n\r\n", PROTOCOL_VIOLATION_INVALID_CHUNK},
+      {"5\r\nhelloX\r\n0\r\n\r\n", PROTOCOL_VIOLATION_INVALID_CHUNK},
+      {"10000000000000000\r\n", PROTOCOL_VIOLATION_INVALID_CHUNK},
+      {"5\r\nhel", PROTOCOL_VIOLATION_BODY_TRUNCATED},
+      {"5\r\nhello\r\n", PROTOCOL_VIOLATION_BODY_TRUNCATED},
+      {"0\r\n", PROTOCOL_VIOLATION_BODY_TRUNCATED},
+      {"0\r\nBad Trailer: x\r\n\r\n", PROTOCOL_VIOLATION_INVALID_HEADER},
+   };
+   for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+   {
+      char text[256];
+      snprintf(text, sizeof text, "%s%s", base, bad[i].body);
+      test_http_violation(text, bad[i].kind);
+   }
+
+   /* chunked must be the last coding, and nothing else is decoded. */
+   test_http_violation("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+                       PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING);
+   test_http_violation("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+                       PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING);
+}
+
+/* Compresses in with zlib: window_bits 15+16 gzip, 15 zlib, -15 raw deflate. Appends to out. */
+static size_t compress_into(const char* in, const int window_bits, char* out, const size_t capacity)
+{
+   z_stream z = {0};
+   assert(deflateInit2(&z, Z_BEST_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+   z.next_in = (Bytef*)in;
+   z.avail_in = (uInt)strlen(in);
+   z.next_out = (Bytef*)out;
+   z.avail_out = (uInt)capacity;
+   assert(deflate(&z, Z_FINISH) == Z_STREAM_END);
+   const size_t n = capacity - z.avail_out;
+   deflateEnd(&z);
+   return n;
+}
+
+/* Serves head + body (binary) and GETs it. auto_decompress as given. */
+static enum HttpConnectionError get_encoded(
+   const char* head, const char* body, const size_t body_length, const bool auto_decompress,
+   struct HttpResponse* res, struct HttpErrorDetail* detail)
+{
+   static char message[16384];
+   const size_t head_length = strlen(head);
+   assert(head_length + body_length <= sizeof message);
+   memcpy(message, head, head_length);
+   memcpy(message + head_length, body, body_length);
+
+   const struct Exchange exchange = {
+      auto_decompress ? PLAIN_REQUEST : "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+      message, head_length + body_length};
+   unsigned port;
+   const pid_t pid = serve_many(&exchange, 1, false, &port);
+   char uri[64];
+   snprintf(uri, sizeof uri, "http://127.0.0.1:%u/", port);
+   struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+   req.io_timeout = 2000;
+   req.auto_decompress = auto_decompress;
+   const enum HttpConnectionError err = http_retrieve_response(&req, heap_allocator, res, detail);
+   assert_served(pid);
+   return err;
+}
+
+static void test_decompress(void)
+{
+   const char* const text =
+      "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.";
+   char packed[4096], head[256];
+   struct HttpResponse res;
+   struct HttpErrorDetail detail;
+
+   const struct { const char* coding; int bits; } cases[] = {
+      {"gzip", 16 + 15}, {"x-gzip", 16 + 15}, {"deflate", 15}, {"deflate", -15} /* raw */,
+   };
+   for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+   {
+      const size_t n = compress_into(text, cases[i].bits, packed, sizeof packed);
+      snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %zu\r\n\r\n", cases[i].coding, n);
+      assert(get_encoded(head, packed, n, true, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, text);
+      http_response_destruct(&res);
+   }
+
+   /* Concatenated gzip members, sent chunked. */
+   {
+      size_t n = compress_into("first half, ", 16 + 15, packed, sizeof packed);
+      n += compress_into("second half", 16 + 15, packed + n, sizeof packed - n);
+      char body[4096];
+      int k = snprintf(body, sizeof body, "%zx\r\n", n);
+      memcpy(body + k, packed, n);
+      k += (int)n;
+      k += snprintf(body + k, sizeof body - (size_t)k, "\r\n0\r\n\r\n");
+      assert(get_encoded("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n",
+                         body, (size_t)k, true, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, "first half, second half");
+      http_response_destruct(&res);
+   }
+
+   /* Two codings: deflate applied first, then gzip; undone in reverse. */
+   {
+      char inner[4096];
+      const size_t inner_length = compress_into(text, 15, inner, sizeof inner - 1);
+      inner[inner_length] = '\0';
+      /* compress_into takes a C string; zlib output may contain NUL, so do it by hand. */
+      z_stream z = {0};
+      assert(deflateInit2(&z, 9, Z_DEFLATED, 16 + 15, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+      z.next_in = (Bytef*)inner;
+      z.avail_in = (uInt)inner_length;
+      z.next_out = (Bytef*)packed;
+      z.avail_out = sizeof packed;
+      assert(deflate(&z, Z_FINISH) == Z_STREAM_END);
+      const size_t n = sizeof packed - z.avail_out;
+      deflateEnd(&z);
+      snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Encoding: deflate, gzip\r\nContent-Length: %zu\r\n\r\n", n);
+      assert(get_encoded(head, packed, n, true, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, text);
+      http_response_destruct(&res);
+   }
+
+   /* auto_decompress off: no Accept-Encoding, body returned as sent. */
+   {
+      const size_t n = compress_into(text, 16 + 15, packed, sizeof packed);
+      snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %zu\r\n\r\n", n);
+      assert(get_encoded(head, packed, n, false, &res, NULL) == HTTP_CONNECT_OK);
+      assert(Bytes_writ(&res.content) == n && memcmp(res.content.slice.data, packed, n) == 0);
+      http_response_destruct(&res);
+   }
+
+   /* Empty body with a Content-Encoding is fine. */
+   assert(get_encoded("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", "", 0, true, &res, NULL) == HTTP_CONNECT_OK);
+   assert_content(&res, "");
+   http_response_destruct(&res);
+
+   /* Unsupported, corrupt, truncated. */
+   assert(get_encoded("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 3\r\n\r\n", "abc", 3, true, &res, &detail) ==
+          HTTP_CONNECT_PROTOCOL_VIOLATION_ERR);
+   assert(detail.violation == PROTOCOL_VIOLATION_UNSUPPORTED_CONTENT_ENCODING);
+   assert(get_encoded("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\n", "abc", 3, true, &res, &detail) ==
+          HTTP_CONNECT_PROTOCOL_VIOLATION_ERR);
+   assert(detail.violation == PROTOCOL_VIOLATION_CORRUPT_CONTENT_ENCODING);
+   {
+      const size_t n = compress_into(text, 16 + 15, packed, sizeof packed) - 10;
+      snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %zu\r\n\r\n", n);
+      assert(get_encoded(head, packed, n, true, &res, &detail) == HTTP_CONNECT_PROTOCOL_VIOLATION_ERR);
+      assert(detail.violation == PROTOCOL_VIOLATION_CORRUPT_CONTENT_ENCODING);
+   }
 }
 
 static void test_http(void)
@@ -653,7 +875,10 @@ static void test_http(void)
    test_http_violation("HTTP/1.1 200 OK\r\n", PROTOCOL_VIOLATION_CRLFCRLF_NOT_FOUND);
    test_http_violation("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", PROTOCOL_VIOLATION_BODY_TRUNCATED);
    test_http_violation("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", PROTOCOL_VIOLATION_INVALID_CONTENT_LENGTH);
-   test_http_violation("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING);
+   test_http_violation("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", PROTOCOL_VIOLATION_UNSUPPORTED_TRANSFER_ENCODING);
+
+   test_chunked();
+   test_decompress();
 
    /* Server accepts but never answers. */
    {
@@ -785,6 +1010,8 @@ static pid_t serve_tls(const char* expected_fmt, const char* response, unsigned*
       return pid;
    }
 
+   /* mbedtls_net_send uses write(): a client that hangs up mid-handshake mustn't kill us. */
+   signal(SIGPIPE, SIG_IGN);
    char expected[1024];
    snprintf(expected, sizeof expected, expected_fmt, *port);
 
@@ -858,6 +1085,651 @@ static int served_status(const pid_t pid)
    return WEXITSTATUS(status);
 }
 
+/* ---- Fake proxy: one process plays every hop (proxy TLS, SOCKS5/CONNECT, origin TLS, origin). ---- */
+
+struct FakeProxy
+{
+   bool tls;                  /* the proxy itself speaks TLS (https://) */
+   bool socks;                /* SOCKS5 handshake */
+   const char* socks_auth;    /* "user:pass" the SOCKS proxy demands, or NULL */
+   const char* socks_target;  /* expected "ATYP host port", e.g. "3 localhost 4433" */
+   int socks_reply;           /* REP to send */
+   const char* connect;       /* expected CONNECT head, or NULL */
+   const char* connect_reply; /* NULL: 200 Connection established */
+   bool origin_tls;           /* TLS to the origin inside the tunnel */
+   const char* request;       /* expected request at the origin, NULL: none */
+   const char* response;
+};
+
+struct ServerTls
+{
+   mbedtls_ssl_config config;
+   mbedtls_x509_crt cert;
+   mbedtls_pk_context key;
+   mbedtls_entropy_context entropy;
+   mbedtls_ctr_drbg_context drbg;
+};
+
+static void server_tls_init(struct ServerTls* t)
+{
+   mbedtls_ssl_config_init(&t->config);
+   mbedtls_x509_crt_init(&t->cert);
+   mbedtls_pk_init(&t->key);
+   mbedtls_entropy_init(&t->entropy);
+   mbedtls_ctr_drbg_init(&t->drbg);
+   assert(psa_crypto_init() == PSA_SUCCESS);
+   assert(mbedtls_ctr_drbg_seed(&t->drbg, mbedtls_entropy_func, &t->entropy, NULL, 0) == 0);
+   assert(mbedtls_x509_crt_parse(&t->cert, (const unsigned char*)TEST_CERT, sizeof TEST_CERT) == 0);
+   assert(mbedtls_pk_parse_key(&t->key, (const unsigned char*)TEST_KEY, sizeof TEST_KEY, NULL, 0,
+                               mbedtls_ctr_drbg_random, &t->drbg) == 0);
+   assert(mbedtls_ssl_config_defaults(&t->config, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                      MBEDTLS_SSL_PRESET_DEFAULT) == 0);
+   mbedtls_ssl_conf_rng(&t->config, mbedtls_ctr_drbg_random, &t->drbg);
+   assert(mbedtls_ssl_conf_own_cert(&t->config, &t->cert, &t->key) == 0);
+}
+
+/* Plain fd, or up to two TLS layers on top of it. */
+struct Stream
+{
+   mbedtls_net_context net;
+   mbedtls_ssl_context ssl[2];
+   int depth;
+};
+
+static int ssl_bio_send(void* ctx, const unsigned char* b, size_t n) { return mbedtls_ssl_write(ctx, b, n); }
+static int ssl_bio_recv(void* ctx, unsigned char* b, size_t n) { return mbedtls_ssl_read(ctx, b, n); }
+
+static bool stream_read(struct Stream* st, void* buffer, const size_t n)
+{
+   for (size_t got = 0; got < n;)
+   {
+      const int k = st->depth > 0
+         ? mbedtls_ssl_read(&st->ssl[st->depth - 1], (unsigned char*)buffer + got, n - got)
+         : mbedtls_net_recv(&st->net, (unsigned char*)buffer + got, n - got);
+      if (k <= 0)
+      {
+         return false;
+      }
+      got += (size_t)k;
+   }
+   return true;
+}
+
+static bool stream_write(struct Stream* st, const void* buffer, const size_t n)
+{
+   for (size_t sent = 0; sent < n;)
+   {
+      const int k = st->depth > 0
+         ? mbedtls_ssl_write(&st->ssl[st->depth - 1], (const unsigned char*)buffer + sent, n - sent)
+         : mbedtls_net_send(&st->net, (const unsigned char*)buffer + sent, n - sent);
+      if (k <= 0)
+      {
+         return false;
+      }
+      sent += (size_t)k;
+   }
+   return true;
+}
+
+static void stream_tls(struct Stream* st, struct ServerTls* t)
+{
+   mbedtls_ssl_context* ssl = &st->ssl[st->depth];
+   mbedtls_ssl_init(ssl);
+   assert(mbedtls_ssl_setup(ssl, &t->config) == 0);
+   if (st->depth == 0)
+   {
+      mbedtls_ssl_set_bio(ssl, &st->net, mbedtls_net_send, mbedtls_net_recv, NULL);
+   }
+   else
+   {
+      mbedtls_ssl_set_bio(ssl, &st->ssl[st->depth - 1], ssl_bio_send, ssl_bio_recv, NULL);
+   }
+   if (mbedtls_ssl_handshake(ssl) != 0)
+   {
+      fprintf(stderr, "fake proxy: handshake failed at depth %d\n", st->depth);
+      _exit(1);
+   }
+   st->depth++;
+}
+
+static void stream_expect_head(struct Stream* st, const char* expected, const char* what)
+{
+   char head[4096];
+   size_t n = 0;
+   while (n < sizeof head - 1 && !(n >= 4 && memcmp(head + n - 4, "\r\n\r\n", 4) == 0) && stream_read(st, head + n, 1))
+   {
+      n++;
+   }
+   head[n] = '\0';
+   if (strcmp(head, expected) != 0)
+   {
+      fprintf(stderr, "fake proxy: %s expected\n%s\ngot\n%s\n", what, expected, head);
+      _exit(1);
+   }
+}
+
+static void fake_socks(struct Stream* st, const struct FakeProxy* f)
+{
+   uint8_t b[512];
+   assert(stream_read(st, b, 2) && b[0] == 5 && stream_read(st, b + 2, b[1]));
+   const bool offers_password = memchr(b + 2, 2, b[1]) != NULL;
+   if (f->socks_auth != NULL && !offers_password)
+   {
+      stream_write(st, (const uint8_t[]){5, 0xff}, 2);
+      _exit(0);
+   }
+   if (f->socks_auth != NULL)
+   {
+      stream_write(st, (const uint8_t[]){5, 2}, 2);
+      char credentials[600];
+      assert(stream_read(st, b, 2) && b[0] == 1 && stream_read(st, b + 2, b[1] + 1u));
+      const uint8_t ulen = b[1], plen = b[2 + ulen];
+      assert(stream_read(st, b + 3 + ulen, plen));
+      snprintf(credentials, sizeof credentials, "%.*s:%.*s", ulen, (char*)b + 2, plen, (char*)b + 3 + ulen);
+      const bool ok = strcmp(credentials, f->socks_auth) == 0;
+      stream_write(st, (const uint8_t[]){1, ok ? 0 : 1}, 2);
+      if (!ok)
+      {
+         fprintf(stderr, "fake socks: bad credentials %s\n", credentials);
+         _exit(1);
+      }
+   }
+   else
+   {
+      stream_write(st, (const uint8_t[]){5, 0}, 2);
+   }
+
+   assert(stream_read(st, b, 4) && b[0] == 5 && b[1] == 1);
+   char host[300];
+   if (b[3] == 1 || b[3] == 4)
+   {
+      const size_t length = b[3] == 1 ? 4 : 16;
+      assert(stream_read(st, b + 4, length));
+      inet_ntop(b[3] == 1 ? AF_INET : AF_INET6, b + 4, host, sizeof host);
+   }
+   else
+   {
+      assert(b[3] == 3 && stream_read(st, b + 4, 1) && stream_read(st, host, b[4]));
+      host[b[4]] = '\0';
+   }
+   uint8_t port[2];
+   assert(stream_read(st, port, 2));
+   char target[400];
+   snprintf(target, sizeof target, "%d %s %u", b[3], host, port[0] << 8 | port[1]);
+   if (strcmp(target, f->socks_target) != 0)
+   {
+      fprintf(stderr, "fake socks: expected %s got %s\n", f->socks_target, target);
+      _exit(1);
+   }
+   stream_write(st, (const uint8_t[]){5, (uint8_t)f->socks_reply, 0, 1, 0, 0, 0, 0, 0, 0}, 10);
+   if (f->socks_reply != 0)
+   {
+      _exit(0);
+   }
+}
+
+static pid_t serve_proxy(const struct FakeProxy* f, unsigned* port)
+{
+   const int listener = socket(AF_INET, SOCK_STREAM, 0);
+   struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+   socklen_t len = sizeof addr;
+   assert(bind(listener, (struct sockaddr*)&addr, sizeof addr) == 0);
+   assert(listen(listener, 1) == 0);
+   assert(getsockname(listener, (struct sockaddr*)&addr, &len) == 0);
+   *port = ntohs(addr.sin_port);
+
+   const pid_t pid = fork();
+   assert(pid >= 0);
+   if (pid != 0)
+   {
+      close(listener);
+      return pid;
+   }
+
+   signal(SIGPIPE, SIG_IGN); /* as in serve_tls */
+   struct ServerTls t;
+   server_tls_init(&t);
+   struct Stream st = {.depth = 0};
+   st.net.fd = accept(listener, NULL, NULL);
+
+   if (f->tls)
+   {
+      stream_tls(&st, &t);
+   }
+   if (f->socks)
+   {
+      fake_socks(&st, f);
+   }
+   if (f->connect != NULL)
+   {
+      stream_expect_head(&st, f->connect, "CONNECT");
+      const char* reply = f->connect_reply != NULL ? f->connect_reply : "HTTP/1.1 200 Connection established\r\n\r\n";
+      stream_write(&st, reply, strlen(reply));
+      if (strncmp(reply, "HTTP/1.1 2", 10) != 0)
+      {
+         _exit(0);
+      }
+   }
+   if (f->origin_tls)
+   {
+      stream_tls(&st, &t);
+   }
+   if (f->request != NULL)
+   {
+      stream_expect_head(&st, f->request, "request");
+      stream_write(&st, f->response, strlen(f->response));
+   }
+   while (st.depth > 0)
+   {
+      mbedtls_ssl_close_notify(&st.ssl[--st.depth]);
+   }
+   close(st.net.fd);
+   _exit(0);
+}
+
+/* GET uri through a fake proxy at proxy_fmt (%u = its port). */
+static enum HttpConnectionError via_proxy(
+   const struct FakeProxy* fake, const char* proxy_fmt, const char* uri, const struct TlsEngine* tls,
+   struct HttpResponse* res, struct HttpErrorDetail* detail)
+{
+   unsigned port;
+   const pid_t pid = serve_proxy(fake, &port);
+   char proxy[128];
+   snprintf(proxy, sizeof proxy, proxy_fmt, port);
+   struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+   req.io_timeout = 2000;
+   req.tls = tls;
+   req.proxy = proxy;
+   const enum HttpConnectionError err = http_retrieve_response(&req, heap_allocator, res, detail);
+   assert(served_status(pid) == 0);
+   return err;
+}
+
+#define ORIGIN_TAIL "Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+#define OK_RESPONSE "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+static void test_proxies(const struct TlsEngine* engine)
+{
+   struct HttpResponse res;
+   struct HttpErrorDetail detail;
+
+   /* HTTP proxy, http target: absolute-form + percent-decoded Basic credentials. */
+   {
+      const struct FakeProxy f = {
+         .request = "GET http://origin.test:8080/path?q=1 HTTP/1.1\r\nHost: origin.test:8080\r\n"
+                    "Proxy-Authorization: Basic dUB4OnA6c3M=\r\n" ORIGIN_TAIL,
+         .response = OK_RESPONSE};
+      assert(via_proxy(&f, "http://u%%40x:p%%3Ass@127.0.0.1:%u", "http://origin.test:8080/path?q=1#frag", NULL, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, "ok");
+      http_response_destruct(&res);
+   }
+
+   /* HTTP proxy, https target: CONNECT (with credentials) then TLS to the origin; no Proxy-Authorization inside. */
+   {
+      const struct FakeProxy f = {
+         .connect = "CONNECT localhost:4433 HTTP/1.1\r\nHost: localhost:4433\r\nProxy-Authorization: Basic YTpi\r\n\r\n",
+         .origin_tls = true,
+         .request = "GET /s HTTP/1.1\r\nHost: localhost:4433\r\n" ORIGIN_TAIL,
+         .response = OK_RESPONSE};
+      assert(via_proxy(&f, "http://a:b@127.0.0.1:%u", "https://localhost:4433/s", engine, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, "ok");
+      http_response_destruct(&res);
+   }
+
+   /* HTTPS proxy, http target: TLS to the proxy, then absolute-form. */
+   {
+      const struct FakeProxy f = {
+         .tls = true,
+         .request = "GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n" ORIGIN_TAIL,
+         .response = OK_RESPONSE};
+      assert(via_proxy(&f, "https://localhost:%u", "http://origin.test/", engine, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, "ok");
+      http_response_destruct(&res);
+   }
+
+   /* HTTPS proxy, https target: TLS inside TLS. */
+   {
+      const struct FakeProxy f = {
+         .tls = true,
+         .connect = "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+         .origin_tls = true,
+         .request = "GET /deep HTTP/1.1\r\nHost: localhost\r\n" ORIGIN_TAIL,
+         .response = OK_RESPONSE};
+      assert(via_proxy(&f, "https://localhost:%u", "https://localhost/deep", engine, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, "ok");
+      http_response_destruct(&res);
+   }
+
+   /* CONNECT refused. */
+   {
+      const struct FakeProxy f = {
+         .connect = "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+         .connect_reply = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"};
+      assert(via_proxy(&f, "http://127.0.0.1:%u", "https://localhost/", engine, &res, &detail) == HTTP_CONNECT_PROXY_ERR);
+      assert(detail.proxy_reply == 407);
+   }
+
+   /* SOCKS5h with username/password, https target: the proxy gets the name. */
+   {
+      const struct FakeProxy f = {
+         .socks = true, .socks_auth = "user:pw", .socks_target = "3 localhost 4433",
+         .origin_tls = true,
+         .request = "GET / HTTP/1.1\r\nHost: localhost:4433\r\n" ORIGIN_TAIL,
+         .response = OK_RESPONSE};
+      assert(via_proxy(&f, "socks5h://user:pw@127.0.0.1:%u", "https://localhost:4433/", engine, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, "ok");
+      http_response_destruct(&res);
+   }
+
+   /* SOCKS5, http target given as an IP: sent as IPv4. */
+   {
+      const struct FakeProxy f = {
+         .socks = true, .socks_target = "1 127.0.0.1 80",
+         .request = "GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n" ORIGIN_TAIL,
+         .response = OK_RESPONSE};
+      assert(via_proxy(&f, "socks5://127.0.0.1:%u", "http://127.0.0.1/x", NULL, &res, NULL) == HTTP_CONNECT_OK);
+      assert_content(&res, "ok");
+      http_response_destruct(&res);
+   }
+
+   /* SOCKS5 resolving locally: "localhost" goes out as an address, not a name. */
+   {
+      const struct FakeProxy f4 = {.socks = true, .socks_target = "1 127.0.0.1 80", .request = "GET / HTTP/1.1\r\nHost: localhost\r\n" ORIGIN_TAIL, .response = OK_RESPONSE};
+      const struct FakeProxy f6 = {.socks = true, .socks_target = "4 ::1 80", .request = "GET / HTTP/1.1\r\nHost: localhost\r\n" ORIGIN_TAIL, .response = OK_RESPONSE};
+      const struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
+      struct addrinfo* first;
+      assert(getaddrinfo("localhost", NULL, &hints, &first) == 0);
+      const bool v6 = first->ai_family == AF_INET6;
+      freeaddrinfo(first);
+      assert(via_proxy(v6 ? &f6 : &f4, "socks5://127.0.0.1:%u", "http://localhost/", NULL, &res, NULL) == HTTP_CONNECT_OK);
+      http_response_destruct(&res);
+   }
+
+   /* SOCKS5 failures: connection refused reply; password required but none given. */
+   {
+      const struct FakeProxy refused = {.socks = true, .socks_target = "3 origin.test 80", .socks_reply = 5};
+      assert(via_proxy(&refused, "socks5h://127.0.0.1:%u", "http://origin.test/", NULL, &res, &detail) == HTTP_CONNECT_PROXY_ERR);
+      assert(detail.proxy_reply == SOCKS5_CONNECTION_REFUSED);
+
+      const struct FakeProxy needs_password = {.socks = true, .socks_auth = "u:p"};
+      assert(via_proxy(&needs_password, "socks5h://127.0.0.1:%u", "http://origin.test/", NULL, &res, &detail) == HTTP_CONNECT_PROXY_ERR);
+      assert(detail.proxy_reply == SOCKS5_NO_ACCEPTABLE_METHOD);
+   }
+
+   /* Bad proxy URIs; an https proxy needs a TLS engine. */
+   {
+      struct HttpRequest req = http_req_construct_cstr("GET", "http://origin.test/", Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+      req.proxy = "ftp://127.0.0.1:1";
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_URI_ERR);
+      req.proxy = "not a uri";
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_URI_ERR);
+      req.proxy = "https://127.0.0.1:1";
+      assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_TLS_ERR);
+   }
+}
+
+/* ---- Async ---- */
+
+static int64_t elapsed_ms(const struct timespec* since)
+{
+   struct timespec now;
+   clock_gettime(CLOCK_MONOTONIC, &now);
+   return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+/* Answers one request after delay_ms. */
+static pid_t serve_slow(const char* response, const int delay_ms, unsigned* port)
+{
+   const int listener = socket(AF_INET, SOCK_STREAM, 0);
+   struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+   socklen_t len = sizeof addr;
+   assert(bind(listener, (struct sockaddr*)&addr, sizeof addr) == 0);
+   assert(listen(listener, 1) == 0);
+   assert(getsockname(listener, (struct sockaddr*)&addr, &len) == 0);
+   *port = ntohs(addr.sin_port);
+   const pid_t pid = fork();
+   assert(pid >= 0);
+   if (pid != 0)
+   {
+      close(listener);
+      return pid;
+   }
+   const int fd = accept(listener, NULL, NULL);
+   char request[4096];
+   size_t n = 0;
+   while (n < sizeof request && !(n >= 4 && memcmp(request + n - 4, "\r\n\r\n", 4) == 0) && recv(fd, request + n, 1, 0) == 1)
+   {
+      n++;
+   }
+   usleep((useconds_t)delay_ms * 1000);
+   send(fd, response, strlen(response), MSG_NOSIGNAL);
+   close(fd);
+   _exit(0);
+}
+
+struct Outcome
+{
+   bool called;
+   enum HttpConnectionError error;
+   struct HttpErrorDetail detail;
+   int status;
+   char body[256];
+   size_t body_length;
+   /* for chaining */
+   struct HttpClient* client;
+   const struct HttpRequest* next;
+   struct Outcome* next_outcome;
+};
+
+static void record(struct HttpResponse* response, const enum HttpConnectionError error,
+                   const struct HttpErrorDetail* detail, void* user_data)
+{
+   struct Outcome* o = user_data;
+   assert(!o->called);
+   o->called = true;
+   o->error = error;
+   o->detail = *detail;
+   assert((response != NULL) == (error == HTTP_CONNECT_OK));
+   if (response != NULL)
+   {
+      o->status = response->status.code;
+      o->body_length = Bytes_writ(&response->content);
+      assert(o->body_length < sizeof o->body);
+      if (o->body_length > 0)
+      {
+         memcpy(o->body, response->content.slice.data, o->body_length);
+      }
+      http_response_destruct(response);
+   }
+   if (o->next != NULL)
+   {
+      assert(http_client_send(o->client, o->next, record, o->next_outcome) == HTTP_CONNECT_OK);
+   }
+}
+
+static bool outcome_body(const struct Outcome* o, const char* expected)
+{
+   return o->called && o->error == HTTP_CONNECT_OK && o->body_length == strlen(expected) &&
+          memcmp(o->body, expected, o->body_length) == 0;
+}
+
+static struct HttpRequest async_request(char* uri, const size_t size, const char* fmt, const unsigned port)
+{
+   snprintf(uri, size, fmt, port);
+   struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+   req.io_timeout = 3000;
+   return req;
+}
+
+static void test_async(const struct TlsEngine* engine)
+{
+   /* Concurrency: 5 servers that each take 300 ms finish together, not one after another. */
+   {
+      enum { N = 5 };
+      char uris[N][64];
+      struct HttpRequest reqs[N];
+      struct Outcome outcomes[N] = {0};
+      pid_t pids[N];
+      struct HttpClient* client = http_client_create(heap_allocator);
+      assert(client != NULL);
+      for (int i = 0; i < N; i++)
+      {
+         char response[128];
+         snprintf(response, sizeof response, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr%d", i);
+         unsigned port;
+         pids[i] = serve_slow(response, 300, &port);
+         reqs[i] = async_request(uris[i], sizeof uris[i], "http://127.0.0.1:%u/", port);
+         assert(http_client_send(client, &reqs[i], record, &outcomes[i]) == HTTP_CONNECT_OK);
+      }
+      struct timespec start;
+      clock_gettime(CLOCK_MONOTONIC, &start);
+      /* Non-blocking: a zero timeout returns at once with everything still pending. */
+      assert(http_client_poll(client, 0) == N && elapsed_ms(&start) < 100);
+      while (http_client_poll(client, -1) > 0)
+      {
+      }
+      const int64_t took = elapsed_ms(&start);
+      assert(took >= 250 && took < 1000);
+      for (int i = 0; i < N; i++)
+      {
+         char expected[16];
+         snprintf(expected, sizeof expected, "r%d", i);
+         assert(outcome_body(&outcomes[i], expected) && outcomes[i].status == 200);
+         assert(served_status(pids[i]) == 0);
+      }
+      http_client_destroy(client);
+   }
+
+   /* A mixed batch on one client: TLS, chunked + trickled, a redirect, refused, unresolvable, timeout. */
+   {
+      struct HttpClient* client = http_client_create(heap_allocator);
+      char u_tls[64], u_chunked[64], u_redirect[64], u_refused[64], u_timeout[64];
+      struct Outcome o_tls = {0}, o_chunked = {0}, o_redirect = {0}, o_refused = {0}, o_dns = {0}, o_timeout = {0};
+
+      unsigned tls_port, chunked_port, redirect_port, timeout_port;
+      const pid_t tls_pid = serve_tls("GET / HTTP/1.1\r\nHost: localhost:%u\r\n" ORIGIN_TAIL, OK_RESPONSE, &tls_port);
+      const pid_t chunked_pid = serve(PLAIN_REQUEST,
+         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", true, &chunked_port);
+      const struct Exchange hops[] = {
+         {"GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n" ORIGIN_TAIL, "HTTP/1.1 302 Found\r\nLocation: /there\r\nContent-Length: 0\r\n\r\n", 0},
+         {"GET /there HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n" ORIGIN_TAIL, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nthere", 0},
+      };
+      const pid_t redirect_pid = serve_many(hops, 2, false, &redirect_port);
+      const pid_t timeout_pid = serve(PLAIN_REQUEST, NULL, false, &timeout_port);
+
+      /* A port nobody listens on. */
+      const int fd = socket(AF_INET, SOCK_STREAM, 0);
+      struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+      socklen_t len = sizeof addr;
+      assert(bind(fd, (struct sockaddr*)&addr, sizeof addr) == 0 && getsockname(fd, (struct sockaddr*)&addr, &len) == 0);
+      close(fd);
+
+      struct HttpRequest r_tls = async_request(u_tls, sizeof u_tls, "https://localhost:%u/", tls_port);
+      r_tls.tls = engine;
+      const struct HttpRequest r_chunked = async_request(u_chunked, sizeof u_chunked, "http://127.0.0.1:%u/", chunked_port);
+      const struct HttpRequest r_redirect = async_request(u_redirect, sizeof u_redirect, "http://127.0.0.1:%u/", redirect_port);
+      const struct HttpRequest r_refused = async_request(u_refused, sizeof u_refused, "http://127.0.0.1:%u/", ntohs(addr.sin_port));
+      const struct HttpRequest r_dns = http_req_construct_cstr("GET", "http://no-such-host.invalid/", Vec_construct(sizeof(struct HttpHeader), heap_allocator), 3000);
+      struct HttpRequest r_timeout = async_request(u_timeout, sizeof u_timeout, "http://127.0.0.1:%u/", timeout_port);
+      r_timeout.io_timeout = 100;
+
+      assert(http_client_send(client, &r_tls, record, &o_tls) == HTTP_CONNECT_OK);
+      assert(http_client_send(client, &r_chunked, record, &o_chunked) == HTTP_CONNECT_OK);
+      assert(http_client_send(client, &r_redirect, record, &o_redirect) == HTTP_CONNECT_OK);
+      assert(http_client_send(client, &r_refused, record, &o_refused) == HTTP_CONNECT_OK);
+      assert(http_client_send(client, &r_dns, record, &o_dns) == HTTP_CONNECT_OK);
+      assert(http_client_send(client, &r_timeout, record, &o_timeout) == HTTP_CONNECT_OK);
+      assert(http_client_pending(client) == 6);
+
+      /* Drive it from "our own" event loop. */
+      while (http_client_pending(client) > 0)
+      {
+         struct pollfd fds[8];
+         const size_t n = http_client_fds(client, fds, 8);
+         assert(n <= 8);
+         poll(fds, n, http_client_timeout(client));
+         http_client_process(client);
+      }
+
+      assert(outcome_body(&o_tls, "ok"));
+      assert(outcome_body(&o_chunked, "abcde"));
+      assert(outcome_body(&o_redirect, "there"));
+      assert(o_refused.called && o_refused.error == HTTP_CONNECT_IO_ERR && o_refused.detail.os_error == ECONNREFUSED);
+      assert(o_dns.called && o_dns.error == HTTP_CONNECT_RESOLVE_ERR);
+      assert(o_timeout.called && o_timeout.error == HTTP_CONNECT_TIMEOUT_ERR);
+      assert(served_status(tls_pid) == 0);
+      assert_served(chunked_pid);
+      assert_served(redirect_pid);
+      assert_served(timeout_pid);
+      http_client_destroy(client);
+   }
+
+   /* A callback that sends the next request. */
+   {
+      struct HttpClient* client = http_client_create(heap_allocator);
+      char u1[64], u2[64];
+      unsigned p1, p2;
+      const pid_t pid1 = serve(PLAIN_REQUEST, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst", false, &p1);
+      const pid_t pid2 = serve(PLAIN_REQUEST, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond", false, &p2);
+      const struct HttpRequest second = async_request(u2, sizeof u2, "http://127.0.0.1:%u/", p2);
+      const struct HttpRequest first = async_request(u1, sizeof u1, "http://127.0.0.1:%u/", p1);
+      struct Outcome o2 = {0};
+      struct Outcome o1 = {.client = client, .next = &second, .next_outcome = &o2};
+      assert(http_client_send(client, &first, record, &o1) == HTTP_CONNECT_OK);
+      while (http_client_poll(client, 1000) > 0)
+      {
+      }
+      assert(outcome_body(&o1, "first") && outcome_body(&o2, "second"));
+      assert_served(pid1);
+      assert_served(pid2);
+      http_client_destroy(client);
+   }
+
+   /* Destroying the client cancels what's in flight. */
+   {
+      struct HttpClient* client = http_client_create(heap_allocator);
+      char u[64];
+      unsigned port;
+      const pid_t pid = serve_slow("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 200, &port);
+      const struct HttpRequest req = async_request(u, sizeof u, "http://127.0.0.1:%u/", port);
+      struct Outcome o = {0};
+      assert(http_client_send(client, &req, record, &o) == HTTP_CONNECT_OK);
+      assert(http_client_poll(client, 0) == 1);
+      http_client_destroy(client);
+      assert(o.called && o.error == HTTP_CONNECT_CANCELLED);
+      assert(served_status(pid) == 0);
+   }
+
+   /* The low-level connection API, and a 100 Continue before the real response. */
+   {
+      char u[64];
+      unsigned port;
+      const pid_t pid = serve(PLAIN_REQUEST,
+         "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nreal", true, &port);
+      const struct HttpRequest req = async_request(u, sizeof u, "http://127.0.0.1:%u/", port);
+      struct HttpConnection connection = http_connection_construct(&req, heap_allocator);
+      bool done;
+      enum HttpConnectionError err;
+      int waits = 0;
+      while ((err = http_connection_perform(&connection, &done)), !done)
+      {
+         struct pollfd pfd = http_connection_pollfd(&connection);
+         assert(pfd.fd >= 0);
+         poll(&pfd, 1, http_connection_timeout(&connection));
+         waits++;
+      }
+      assert(err == HTTP_CONNECT_OK && waits > 0);
+      assert(Vec_count(&connection.responses) == 2); /* the 100, then the 200 */
+      struct HttpResponse res;
+      http_connection_take_response(&connection, &res);
+      assert(res.status.code == 200);
+      assert_content(&res, "real");
+      http_response_destruct(&res);
+      http_connection_destruct(&connection);
+      assert_served(pid);
+   }
+}
+
 static void test_tls(void)
 {
    /* The engine takes a CA file; write the test cert to one. */
@@ -865,11 +1737,12 @@ static void test_tls(void)
    const int ca_fd = mkstemp(ca_path);
    assert(ca_fd >= 0 && write(ca_fd, TEST_CERT, sizeof TEST_CERT - 1) == (ssize_t)(sizeof TEST_CERT - 1));
    close(ca_fd);
-   struct TlsMbedtls* trusted = tls_mbedtls_create(ca_path);
+   static struct TlsMbedtls trusted; /* caller-owned: no allocation by the library */
+   assert(tls_mbedtls_init(&trusted, ca_path));
    unlink(ca_path);
-   assert(trusted != NULL);
-   const struct TlsEngine engine = tls_mbedtls_engine(trusted);
-   assert(tls_mbedtls_create("/nonexistent/ca.pem") == NULL);
+   const struct TlsEngine engine = tls_mbedtls_engine(&trusted);
+   struct TlsMbedtls missing;
+   assert(!tls_mbedtls_init(&missing, "/nonexistent/ca.pem"));
 
    char uri[128];
    struct HttpResponse res;
@@ -878,7 +1751,7 @@ static void test_tls(void)
    {
       unsigned port;
       const pid_t pid = serve_tls(
-         "GET /secure?x=1 HTTP/1.1\r\nHost: localhost:%u\r\nConnection: close\r\n\r\n",
+         "GET /secure?x=1 HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
          "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret", &port);
       snprintf(uri, sizeof uri, "https://localhost:%u/secure?x=1", port);
       struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
@@ -895,7 +1768,7 @@ static void test_tls(void)
    {
       unsigned port;
       const pid_t pid = serve_tls(
-         "GET / HTTP/1.1\r\nHost: localhost:%u\r\nConnection: close\r\n\r\n",
+         "GET / HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
          "HTTP/1.1 200 OK\r\n\r\nuntil close_notify", &port);
       snprintf(uri, sizeof uri, "https://localhost:%u", port);
       struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
@@ -921,9 +1794,9 @@ static void test_tls(void)
 
    /* Untrusted: the system bundle doesn't include the self-signed test cert. */
    {
-      struct TlsMbedtls* system = tls_mbedtls_create(NULL);
-      assert(system != NULL);
-      const struct TlsEngine system_engine = tls_mbedtls_engine(system);
+      struct TlsMbedtls system;
+      assert(tls_mbedtls_init(&system, NULL));
+      const struct TlsEngine system_engine = tls_mbedtls_engine(&system);
       unsigned port;
       const pid_t pid = serve_tls("", "", &port);
       snprintf(uri, sizeof uri, "https://localhost:%u/", port);
@@ -932,14 +1805,14 @@ static void test_tls(void)
       req.tls = &system_engine;
       assert(http_retrieve_response(&req, heap_allocator, &res, NULL) == HTTP_CONNECT_TLS_VERIFY_ERR);
       assert(served_status(pid) == 2);
-      tls_mbedtls_destroy(system);
+      tls_mbedtls_destruct(&system);
    }
 
    /* http -> https redirect. */
    {
       unsigned tls_port;
       const pid_t tls_pid = serve_tls(
-         "GET /upgraded HTTP/1.1\r\nHost: localhost:%u\r\nConnection: close\r\n\r\n",
+         "GET /upgraded HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", &tls_port);
       char redirect[256];
       snprintf(redirect, sizeof redirect,
@@ -958,7 +1831,9 @@ static void test_tls(void)
       assert(served_status(tls_pid) == 0);
    }
 
-   tls_mbedtls_destroy(trusted);
+   test_proxies(&engine);
+   test_async(&engine);
+   tls_mbedtls_destruct(&trusted);
 }
 
 int main(void)
@@ -971,6 +1846,7 @@ int main(void)
    test_bytes(heap_allocator);
    test_vec(heap_allocator);
    test_arena();
+   mbedtls_psa_crypto_free();
    puts("all tests passed");
    return 0;
 }

@@ -54,11 +54,11 @@ static bool in_set(const char c, const char set[])
 }
 
 static bool is_alpha(const char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-static bool is_digit(const char c) { return c >= '0' && c <= '9'; }
-static bool is_hex(const char c) { return is_digit(c) || in_set(c, "abcdefABCDEF"); }
+static bool uri_is_digit(const char c) { return c >= '0' && c <= '9'; }
+static bool is_hex(const char c) { return uri_is_digit(c) || in_set(c, "abcdefABCDEF"); }
 
 /* unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~" */
-static bool is_unreserved(const char c) { return is_alpha(c) || is_digit(c) || in_set(c, "-._~"); }
+static bool is_unreserved(const char c) { return is_alpha(c) || uri_is_digit(c) || in_set(c, "-._~"); }
 
 /* sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "=" */
 static bool is_sub_delim(const char c) { return in_set(c, "!$&'()*+,;="); }
@@ -147,7 +147,7 @@ static bool valid_scheme(const struct Slice s)
    }
    for (uint64_t i = 1; i < s.length; i++)
    {
-      if (!is_alpha(s.data[i]) && !is_digit(s.data[i]) && !in_set(s.data[i], "+-."))
+      if (!is_alpha(s.data[i]) && !uri_is_digit(s.data[i]) && !in_set(s.data[i], "+-."))
       {
          return false;
       }
@@ -174,7 +174,7 @@ static bool valid_ipv4(const struct Slice s)
       }
       const uint64_t start = i;
       unsigned value = 0;
-      while (i < s.length && is_digit(s.data[i]) && i - start < 3)
+      while (i < s.length && uri_is_digit(s.data[i]) && i - start < 3)
       {
          value = value * 10 + (unsigned)(s.data[i] - '0');
          i++;
@@ -279,7 +279,7 @@ static bool parse_port(const struct Slice s, struct OptionU16* port)
    uint32_t value = 0;
    for (uint64_t i = 0; i < s.length; i++)
    {
-      if (!is_digit(s.data[i]))
+      if (!uri_is_digit(s.data[i]))
       {
          return false;
       }
@@ -625,7 +625,7 @@ static char to_upper(const char c) { return c >= 'a' && c <= 'z' ? (char)(c - 'a
 
 static int hex_value(const char c)
 {
-   return is_digit(c) ? c - '0' : to_lower(c) - 'a' + 10;
+   return uri_is_digit(c) ? c - '0' : to_lower(c) - 'a' + 10;
 }
 
 static bool put_char(struct Bytes* out, const char c)

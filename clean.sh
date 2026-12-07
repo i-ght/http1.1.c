@@ -1,3 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# Deletes everything build.sh made in bin/.
 cd "$(dirname "$0")"
-find bin -type f ! -name .gitkeep -delete
+find bin -mindepth 1 ! -name .gitkeep -delete

@@ -1,10 +1,9 @@
-#define _GNU_SOURCE
-
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -12,6 +11,65 @@
 #include "socket.h"
 
 enum { HOST_MAX = 256 };
+
+/* One TLS session; its transport is the layer below, or the fd. */
+struct TlsLayer
+{
+    struct TlsEngine engine;
+    void* session; /* engine.session_size bytes right after the layer, same block */
+    struct TlsLayer* below;
+    int fd;
+    struct Allocator allocator;
+    size_t block_size;
+};
+
+/* The session follows the layer, aligned for any type. */
+static size_t session_offset(void)
+{
+    const size_t align = _Alignof(max_align_t);
+    return (sizeof(struct TlsLayer) + align - 1) / align * align;
+}
+
+static enum TlsStatus errno_status(const enum TlsStatus would_block)
+{
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? would_block : TLS_ERR;
+}
+
+static enum TlsStatus transport_send(void* ctx, const char* buffer, const size_t length, size_t* n)
+{
+    const struct TlsLayer* layer = ctx;
+    if (layer->below != NULL)
+    {
+        return layer->below->engine.write(layer->below->session, buffer, length, n);
+    }
+    const ssize_t sent = send(layer->fd, buffer, length, MSG_NOSIGNAL);
+    if (sent < 0)
+    {
+        return errno_status(TLS_WANT_WRITE);
+    }
+    *n = (size_t)sent;
+    return TLS_OK;
+}
+
+static enum TlsStatus transport_recv(void* ctx, char* buffer, const size_t capacity, size_t* n)
+{
+    const struct TlsLayer* layer = ctx;
+    if (layer->below != NULL)
+    {
+        return layer->below->engine.read(layer->below->session, buffer, capacity, n);
+    }
+    const ssize_t received = recv(layer->fd, buffer, capacity, 0);
+    if (received < 0)
+    {
+        return errno_status(TLS_WANT_READ);
+    }
+    if (received == 0)
+    {
+        return TLS_CLOSED;
+    }
+    *n = (size_t)received;
+    return TLS_OK;
+}
 
 /* Non-blocking connect so the timeout can be enforced, then back to blocking. */
 static int connect_with_timeout(const struct addrinfo* ai, const int timeout_ms)
@@ -62,7 +120,7 @@ static int connect_with_timeout(const struct addrinfo* ai, const int timeout_ms)
 
 struct Socket socket_from_fd(const int fd, const int timeout_ms)
 {
-    struct Socket s = {.fd = fd, .timeout_ms = timeout_ms, .start = 0, .end = 0, .tls_session = NULL};
+    struct Socket s = {.fd = fd, .timeout_ms = timeout_ms, .start = 0, .end = 0, .tls = NULL, .want = 0};
     return s;
 }
 
@@ -111,10 +169,12 @@ enum SocketError socket_connect(
 
 void socket_close(struct Socket* s)
 {
-    if (s->tls_session != NULL)
+    while (s->tls != NULL)
     {
-        s->tls.session_free(s->tls_session);
-        s->tls_session = NULL;
+        struct TlsLayer* layer = s->tls;
+        s->tls = layer->below;
+        layer->engine.session_destruct(layer->session);
+        layer->allocator.resize(layer->allocator.ctx, layer, layer->block_size, 0);
     }
     if (s->fd >= 0)
     {
@@ -159,9 +219,39 @@ static enum SocketError tls_wait(const struct Socket* s, const enum TlsStatus st
     return wait_for(s, status == TLS_WANT_READ ? POLLIN : POLLOUT);
 }
 
-enum SocketError socket_start_tls(struct Socket* s, const struct TlsEngine* engine, const struct Slice host)
+enum SocketError socket_start_tls(
+    struct Socket* s, const struct TlsEngine* engine, const struct Slice host, const struct Allocator allocator)
 {
-    assert(s->tls_session == NULL);
+    enum SocketError err = socket_tls_begin(s, engine, host, allocator);
+    while (err == SOCKET_OK && (err = socket_tls_handshake(s)) == SOCKET_WOULD_BLOCK)
+    {
+        err = wait_for(s, s->want);
+    }
+    return err;
+}
+
+enum SocketError socket_tls_handshake(struct Socket* s)
+{
+    const enum TlsStatus status = s->tls->engine.handshake(s->tls->session);
+    if (status == TLS_OK)
+    {
+        return SOCKET_OK;
+    }
+    if (status != TLS_WANT_READ && status != TLS_WANT_WRITE)
+    {
+        return tls_error(status);
+    }
+    s->want = status == TLS_WANT_READ ? POLLIN : POLLOUT;
+    return SOCKET_WOULD_BLOCK;
+}
+
+enum SocketError socket_tls_begin(
+    struct Socket* s, const struct TlsEngine* engine, const struct Slice host, const struct Allocator allocator)
+{
+    if (s->start != s->end)
+    {
+        return SOCKET_ERR_TLS; /* plaintext arrived where the handshake should be */
+    }
     if (host.length == 0 || host.length >= HOST_MAX)
     {
         return SOCKET_ERR_TLS_VERIFY;
@@ -177,30 +267,27 @@ enum SocketError socket_start_tls(struct Socket* s, const struct TlsEngine* engi
         return SOCKET_ERR_IO;
     }
 
-    s->tls = *engine;
-    s->tls_session = engine->session_new(engine->ctx, s->fd, host_cstr);
-    if (s->tls_session == NULL)
+    const size_t block_size = session_offset() + engine->session_size;
+    struct TlsLayer* layer = allocator.resize(allocator.ctx, NULL, 0, block_size);
+    if (layer == NULL)
     {
+        return SOCKET_ERR_ALLOC;
+    }
+    layer->engine = *engine;
+    layer->session = (char*)layer + session_offset();
+    layer->below = s->tls;
+    layer->fd = s->fd;
+    layer->allocator = allocator;
+    layer->block_size = block_size;
+    const struct TlsTransport transport = {.send = transport_send, .recv = transport_recv, .ctx = layer};
+    if (!engine->session_init(engine->ctx, layer->session, transport, host_cstr))
+    {
+        allocator.resize(allocator.ctx, layer, block_size, 0);
         return SOCKET_ERR_TLS;
     }
-
-    for (;;)
-    {
-        const enum TlsStatus status = s->tls.handshake(s->tls_session);
-        if (status == TLS_OK)
-        {
-            return SOCKET_OK;
-        }
-        if (status != TLS_WANT_READ && status != TLS_WANT_WRITE)
-        {
-            return tls_error(status);
-        }
-        const enum SocketError err = tls_wait(s, status);
-        if (err != SOCKET_OK)
-        {
-            return err;
-        }
-    }
+    /* Owned by the socket from here, so socket_close frees it on any failure. */
+    s->tls = layer;
+    return SOCKET_OK;
 }
 
 static enum SocketError tls_send_all(struct Socket* s, const struct Slice data)
@@ -209,7 +296,7 @@ static enum SocketError tls_send_all(struct Socket* s, const struct Slice data)
     while (sent < data.length)
     {
         size_t n;
-        const enum TlsStatus status = s->tls.write(s->tls_session, data.data + sent, data.length - sent, &n);
+        const enum TlsStatus status = s->tls->engine.write(s->tls->session, data.data + sent, data.length - sent, &n);
         if (status == TLS_OK)
         {
             sent += n;
@@ -230,7 +317,7 @@ static enum SocketError tls_send_all(struct Socket* s, const struct Slice data)
 
 enum SocketError socket_send_all(struct Socket* s, const struct Slice data)
 {
-    if (s->tls_session != NULL)
+    if (s->tls != NULL)
     {
         return tls_send_all(s, data);
     }
@@ -266,10 +353,10 @@ static enum SocketError fill(struct Socket* s, bool* closed)
     s->start = s->end = 0;
 
     /* TLS: read first, since the engine may already hold decrypted bytes. */
-    while (s->tls_session != NULL)
+    while (s->tls != NULL)
     {
         size_t n;
-        const enum TlsStatus status = s->tls.read(s->tls_session, s->buffer, sizeof s->buffer, &n);
+        const enum TlsStatus status = s->tls->engine.read(s->tls->session, s->buffer, sizeof s->buffer, &n);
         if (status == TLS_OK)
         {
             s->end = n;
@@ -381,6 +468,31 @@ enum SocketError socket_recv_until(
     }
 }
 
+enum SocketError socket_recv_into(struct Socket* s, void* buffer, size_t n)
+{
+    char* out = buffer;
+    while (n > 0)
+    {
+        bool closed;
+        const enum SocketError err = fill(s, &closed);
+        if (err != SOCKET_OK)
+        {
+            return err;
+        }
+        if (closed)
+        {
+            return SOCKET_ERR_CLOSED;
+        }
+        const size_t available = s->end - s->start;
+        const size_t moved = n < available ? n : available;
+        memcpy(out, s->buffer + s->start, moved);
+        s->start += moved;
+        out += moved;
+        n -= moved;
+    }
+    return SOCKET_OK;
+}
+
 enum SocketError socket_recv_exact(struct Socket* s, struct Bytes* bytes, uint64_t n)
 {
     while (n > 0)
@@ -421,4 +533,137 @@ enum SocketError socket_recv_to_close(struct Socket* s, struct Bytes* bytes)
             return err;
         }
     }
+}
+
+enum SocketError socket_open(struct Socket* s, const struct addrinfo* ai, const int timeout_ms)
+{
+    *s = socket_from_fd(-1, timeout_ms);
+    const int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0)
+    {
+        return SOCKET_ERR_IO;
+    }
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+    {
+        const int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+        return SOCKET_ERR_IO;
+    }
+    s->fd = fd;
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+    {
+        return SOCKET_OK;
+    }
+    if (errno == EINPROGRESS)
+    {
+        s->want = POLLOUT;
+        return SOCKET_WOULD_BLOCK;
+    }
+    socket_close(s);
+    return SOCKET_ERR_IO;
+}
+
+enum SocketError socket_open_finish(struct Socket* s)
+{
+    struct pollfd pfd = {.fd = s->fd, .events = POLLOUT};
+    const int rc = poll(&pfd, 1, 0);
+    if (rc == 0 || (rc < 0 && errno == EINTR))
+    {
+        s->want = POLLOUT;
+        return SOCKET_WOULD_BLOCK;
+    }
+    int err = 0;
+    socklen_t len = sizeof err;
+    if (rc < 0 || getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
+    {
+        return SOCKET_ERR_IO;
+    }
+    if (err != 0)
+    {
+        errno = err;
+        return SOCKET_ERR_IO;
+    }
+    return SOCKET_OK;
+}
+
+/* Maps a TLS status from a non-blocking call. */
+static enum SocketError tls_try_status(struct Socket* s, const enum TlsStatus status)
+{
+    switch (status)
+    {
+    case TLS_OK: return SOCKET_OK;
+    case TLS_WANT_READ: s->want = POLLIN; return SOCKET_WOULD_BLOCK;
+    case TLS_WANT_WRITE: s->want = POLLOUT; return SOCKET_WOULD_BLOCK;
+    case TLS_CLOSED: return SOCKET_ERR_CLOSED;
+    default: return tls_error(status);
+    }
+}
+
+enum SocketError socket_try_send(struct Socket* s, const struct Slice data, size_t* sent)
+{
+    *sent = 0;
+    if (data.length == 0)
+    {
+        return SOCKET_OK;
+    }
+    if (s->tls != NULL)
+    {
+        return tls_try_status(s, s->tls->engine.write(s->tls->session, data.data, data.length, sent));
+    }
+    const ssize_t n = send(s->fd, data.data, data.length, MSG_NOSIGNAL);
+    if (n >= 0)
+    {
+        *sent = (size_t)n;
+        return SOCKET_OK;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+    {
+        s->want = POLLOUT;
+        return SOCKET_WOULD_BLOCK;
+    }
+    return SOCKET_ERR_IO;
+}
+
+enum SocketError socket_try_recv(struct Socket* s, struct Bytes* bytes)
+{
+    size_t n = 0;
+    if (s->start == s->end)
+    {
+        s->start = s->end = 0;
+        if (s->tls != NULL)
+        {
+            const enum SocketError err = tls_try_status(s, s->tls->engine.read(s->tls->session, s->buffer, sizeof s->buffer, &n));
+            if (err != SOCKET_OK)
+            {
+                return err;
+            }
+        }
+        else
+        {
+            const ssize_t received = recv(s->fd, s->buffer, sizeof s->buffer, 0);
+            if (received == 0)
+            {
+                return SOCKET_ERR_CLOSED;
+            }
+            if (received < 0)
+            {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                {
+                    s->want = POLLIN;
+                    return SOCKET_WOULD_BLOCK;
+                }
+                return SOCKET_ERR_IO;
+            }
+            n = (size_t)received;
+        }
+        s->end = n;
+    }
+    if (Bytes_write(bytes, (const uint8_t*)s->buffer + s->start, s->end - s->start) != OK)
+    {
+        return SOCKET_ERR_ALLOC;
+    }
+    s->start = s->end = 0;
+    return SOCKET_OK;
 }
