@@ -26,6 +26,14 @@ HEADERS="slice allocator bytes vec uri tls socket socks5 resolve decompress tls_
 
 mkdir -p bin/obj
 
+# Each target runs at most once per invocation (cli, examples and tests all need static).
+DONE=" "
+once() {
+    case $DONE in *" $1 "*) return 0 ;; esac
+    DONE="$DONE$1 "
+    "build_$1"
+}
+
 objects() {
     mkdir -p bin/obj
     for s in $SOURCES; do
@@ -79,14 +87,14 @@ build_single() {
 }
 
 build_cli() {
-    build_static
+    once static
     $CC $STRICT cli/main.c bin/libhttp1.1.a $LIBS -o bin/http1.1
     echo "built bin/http1.1"
 }
 
 build_examples() {
-    build_static
-    build_single
+    once static
+    once single
     for e in get async arena; do
         $CC $STRICT examples/$e.c bin/libhttp1.1.a $LIBS -o bin/example_$e
     done
@@ -95,7 +103,7 @@ build_examples() {
 }
 
 build_tests() {
-    build_static
+    once static
     # The tests run fork()ed servers and mbedTLS server APIs: default GNU dialect.
     $CC $BASE tests/code.c bin/libhttp1.1.a $LIBS -o bin/http1.1_tests
     echo "built bin/http1.1_tests"
@@ -104,13 +112,8 @@ build_tests() {
 [ $# -eq 0 ] && set -- all
 for target in "$@"; do
     case $target in
-        static) build_static ;;
-        shared) build_shared ;;
-        single) build_single ;;
-        cli) build_cli ;;
-        examples) build_examples ;;
-        tests) build_tests ;;
-        all) build_static; build_shared; build_single; build_cli; build_examples; build_tests ;;
+        static | shared | single | cli | examples | tests) once $target ;;
+        all) for t in static shared single cli examples tests; do once $t; done ;;
         *) echo "unknown target: $target (static shared single cli examples tests all)" >&2; exit 2 ;;
     esac
 done
