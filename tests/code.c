@@ -463,7 +463,7 @@ static void assert_served(const pid_t pid)
 }
 
 static const char* const PLAIN_REQUEST =
-   "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n";
+   "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n";
 
 /* GET http://127.0.0.1:port/ expecting a protocol violation. */
 static void test_http_violation(const char* response, const enum ProtocolViolationKind expected)
@@ -486,7 +486,7 @@ static void test_http_get(const struct Allocator allocator)
 {
    unsigned port;
    const pid_t pid = serve(
-      "GET /a/b?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+      "GET /a/b?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/plain\r\n"
       "content-length:5\r\n"
@@ -536,11 +536,11 @@ static void test_redirects(void)
    /* Relative redirects on one server: 301 to an absolute path, then 303 to a relative path. */
    {
       const struct Exchange exchanges[] = {
-         {"GET /a/start HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         {"GET /a/start HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
           "HTTP/1.1 301 Moved Permanently\r\nLocation: /b/next?x=1\r\nContent-Length: 5\r\n\r\nmoved", 0},
-         {"GET /b/next?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         {"GET /b/next?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
           "HTTP/1.1 303 See Other\r\nLocation: ../c/./final\r\n\r\n", 0},
-         {"GET /c/final HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         {"GET /c/final HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
           "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone", 0},
       };
       unsigned port;
@@ -556,7 +556,7 @@ static void test_redirects(void)
    {
       unsigned to;
       const pid_t to_pid = serve(
-         "GET /landing HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         "GET /landing HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false, &to);
       char location[256];
       snprintf(location, sizeof location,
@@ -564,7 +564,7 @@ static void test_redirects(void)
       unsigned from;
       const pid_t from_pid = serve(
          "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Basic eDp5\r\nAccept: */*\r\n"
-         "Cookie: a=b\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         "Cookie: a=b\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
          location, false, &from);
 
       struct Vec headers = Vec_construct(sizeof(struct HttpHeader), heap_allocator);
@@ -588,9 +588,9 @@ static void test_redirects(void)
    /* max_redirects = 1: the second redirect is an error. */
    {
       const struct Exchange exchanges[] = {
-         {"GET /1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         {"GET /1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
           "HTTP/1.1 307 Temporary Redirect\r\nLocation: /2\r\nContent-Length: 0\r\n\r\n", 0},
-         {"GET /2 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         {"GET /2 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
           "HTTP/1.1 302 Found\r\nLocation: /3\r\nContent-Length: 0\r\n\r\n", 0},
       };
       unsigned port;
@@ -732,7 +732,7 @@ static enum HttpConnectionError get_encoded(
    memcpy(message + head_length, body, body_length);
 
    const struct Exchange exchange = {
-      auto_decompress ? PLAIN_REQUEST : "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+      auto_decompress ? PLAIN_REQUEST : "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: keep-alive\r\n\r\n",
       message, head_length + body_length};
    unsigned port;
    const pid_t pid = serve_many(&exchange, 1, false, &port);
@@ -1345,7 +1345,7 @@ static enum HttpConnectionError via_proxy(
    return err;
 }
 
-#define ORIGIN_TAIL "Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+#define ORIGIN_TAIL "Accept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n"
 #define OK_RESPONSE "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 
 static void test_proxies(const struct TlsEngine* engine)
@@ -1730,6 +1730,297 @@ static void test_async(const struct TlsEngine* engine)
    }
 }
 
+/* ---- Keep-alive ---- */
+
+/* One accepted connection serving several exchanges in order. response NULL: read the request, then hang up. */
+struct ServedConnection
+{
+   const struct Exchange* exchanges;
+   size_t count;
+};
+
+/*
+   Accepts each connection in turn (TLS if tls) and serves its exchanges.
+   Exits 0 iff every request matched and no other connection was opened.
+*/
+static pid_t serve_connections(const struct ServedConnection* connections, const size_t count, const bool tls, unsigned* port)
+{
+   const int listener = socket(AF_INET, SOCK_STREAM, 0);
+   struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+   socklen_t len = sizeof addr;
+   assert(bind(listener, (struct sockaddr*)&addr, sizeof addr) == 0);
+   assert(listen(listener, 4) == 0);
+   assert(getsockname(listener, (struct sockaddr*)&addr, &len) == 0);
+   *port = ntohs(addr.sin_port);
+   const pid_t pid = fork();
+   assert(pid >= 0);
+   if (pid != 0)
+   {
+      close(listener);
+      return pid;
+   }
+   signal(SIGPIPE, SIG_IGN);
+   struct ServerTls t;
+   if (tls)
+   {
+      server_tls_init(&t);
+   }
+   for (size_t c = 0; c < count; c++)
+   {
+      struct Stream st = {.depth = 0};
+      st.net.fd = accept(listener, NULL, NULL);
+      if (tls)
+      {
+         stream_tls(&st, &t);
+      }
+      for (size_t e = 0; e < connections[c].count; e++)
+      {
+         const struct Exchange* x = &connections[c].exchanges[e];
+         char expected[1024];
+         snprintf(expected, sizeof expected, x->expected_fmt, *port);
+         stream_expect_head(&st, expected, "keep-alive request");
+         if (x->response_fmt == NULL)
+         {
+            break;
+         }
+         char response[1024];
+         const int n = snprintf(response, sizeof response, x->response_fmt, *port);
+         stream_write(&st, response, (size_t)n);
+      }
+      while (st.depth > 0)
+      {
+         mbedtls_ssl_close_notify(&st.ssl[--st.depth]);
+      }
+      close(st.net.fd);
+   }
+   /* Reuse means no further connections. */
+   struct pollfd pfd = {.fd = listener, .events = POLLIN};
+   if (poll(&pfd, 1, 300) != 0)
+   {
+      fprintf(stderr, "keep-alive server: unexpected extra connection\n");
+      _exit(3);
+   }
+   _exit(0);
+}
+
+#define KA_REQUEST(path) "GET " path " HTTP/1.1\r\nHost: %s:%%u\r\n" ORIGIN_TAIL
+#define KA_GET(path) "GET " path " HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n" ORIGIN_TAIL
+
+/* GET http://127.0.0.1:port<path> through pool (may be NULL). */
+static enum HttpConnectionError ka_get(const unsigned port, const char* path, const char* method,
+                                       struct HttpPool* pool, struct HttpResponse* res, struct HttpErrorDetail* detail)
+{
+   char uri[128];
+   snprintf(uri, sizeof uri, "http://127.0.0.1:%u%s", port, path);
+   struct HttpRequest req = http_req_construct_cstr(method, uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
+   req.io_timeout = 2000;
+   req.pool = pool;
+   return http_retrieve_response(&req, heap_allocator, res, detail);
+}
+
+static void ka_get_ok(const unsigned port, const char* path, struct HttpPool* pool, const char* body)
+{
+   struct HttpResponse res;
+   assert(ka_get(port, path, "GET", pool, &res, NULL) == HTTP_CONNECT_OK);
+   assert_content(&res, body);
+   http_response_destruct(&res);
+}
+
+static void test_keep_alive(const struct TlsEngine* engine)
+{
+   struct HttpPool pool;
+   http_pool_init(&pool, heap_allocator);
+   unsigned port;
+
+   /* Three requests, one connection: Content-Length, chunked, and a 204. */
+   {
+      const struct Exchange x[] = {
+         {KA_GET("/1"), "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none", 0},
+         {KA_GET("/2"), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n", 0},
+         {KA_GET("/3"), "HTTP/1.1 204 No Content\r\n\r\n", 0},
+      };
+      const struct ServedConnection c[] = {{x, 3}};
+      const pid_t pid = serve_connections(c, 1, false, &port);
+      ka_get_ok(port, "/1", &pool, "one");
+      assert(http_pool_idle(&pool) == 1);
+      ka_get_ok(port, "/2", &pool, "two");
+      ka_get_ok(port, "/3", &pool, "");
+      assert(http_pool_idle(&pool) == 1);
+      assert(served_status(pid) == 0);
+      http_pool_destruct(&pool);
+      http_pool_init(&pool, heap_allocator);
+   }
+
+   /* No pool: a same-origin redirect still reuses the connection. */
+   {
+      const struct Exchange x[] = {
+         {KA_GET("/old"), "HTTP/1.1 301 Moved\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n", 0},
+         {KA_GET("/new"), "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew", 0},
+      };
+      const struct ServedConnection c[] = {{x, 2}};
+      const pid_t pid = serve_connections(c, 1, false, &port);
+      ka_get_ok(port, "/old", NULL, "new");
+      assert(served_status(pid) == 0);
+   }
+
+   /* Not reusable: Connection: close, a body that ends at EOF, HTTP/1.0 without keep-alive, Keep-Alive: timeout=0. */
+   {
+      const char* const unreusable[] = {
+         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\na",
+         "HTTP/1.1 200 OK\r\n\r\na",
+         "HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\na",
+         "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=0\r\nContent-Length: 1\r\n\r\na",
+      };
+      for (size_t i = 0; i < sizeof unreusable / sizeof unreusable[0]; i++)
+      {
+         const struct Exchange first[] = {{KA_GET("/"), unreusable[i], 0}};
+         const struct Exchange second[] = {{KA_GET("/"), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb", 0}};
+         const struct ServedConnection c[] = {{first, 1}, {second, 1}};
+         const pid_t pid = serve_connections(c, 2, false, &port);
+         ka_get_ok(port, "/", &pool, "a");
+         assert(http_pool_idle(&pool) == 0);
+         ka_get_ok(port, "/", &pool, "b");
+         assert(served_status(pid) == 0);
+         http_pool_destruct(&pool);
+         http_pool_init(&pool, heap_allocator);
+      }
+   }
+
+   /* HTTP/1.0 with Connection: keep-alive is reusable. */
+   {
+      const struct Exchange x[] = {
+         {KA_GET("/"), "HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nKeep-Alive: timeout=5, max=10\r\nContent-Length: 1\r\n\r\na", 0},
+         {KA_GET("/"), "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nb", 0},
+      };
+      const struct ServedConnection c[] = {{x, 2}};
+      const pid_t pid = serve_connections(c, 1, false, &port);
+      ka_get_ok(port, "/", &pool, "a");
+      ka_get_ok(port, "/", &pool, "b");
+      assert(served_status(pid) == 0);
+      http_pool_destruct(&pool);
+      http_pool_init(&pool, heap_allocator);
+   }
+
+   /* An idle connection the server already closed is noticed and replaced. */
+   {
+      const struct Exchange first[] = {{KA_GET("/"), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", 0}};
+      const struct Exchange second[] = {{KA_GET("/"), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb", 0}};
+      const struct ServedConnection c[] = {{first, 1}, {second, 1}};
+      const pid_t pid = serve_connections(c, 2, false, &port);
+      ka_get_ok(port, "/", &pool, "a");
+      usleep(50 * 1000); /* the server has hung up by now */
+      ka_get_ok(port, "/", &pool, "b");
+      assert(served_status(pid) == 0);
+      http_pool_destruct(&pool);
+      http_pool_init(&pool, heap_allocator);
+   }
+
+   /* The server hangs up only after the request is sent: GET is retried on a new connection... */
+   {
+      const struct Exchange first[] = {
+         {KA_GET("/"), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", 0},
+         {KA_GET("/"), NULL, 0}};
+      const struct Exchange second[] = {{KA_GET("/"), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb", 0}};
+      const struct ServedConnection c[] = {{first, 2}, {second, 1}};
+      const pid_t pid = serve_connections(c, 2, false, &port);
+      ka_get_ok(port, "/", &pool, "a");
+      ka_get_ok(port, "/", &pool, "b");
+      assert(served_status(pid) == 0);
+      http_pool_destruct(&pool);
+      http_pool_init(&pool, heap_allocator);
+   }
+   /* ...but POST isn't idempotent, so it isn't. */
+   {
+      const struct Exchange first[] = {
+         {"POST / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n" ORIGIN_TAIL, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", 0},
+         {"POST / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n" ORIGIN_TAIL, NULL, 0}};
+      const struct ServedConnection c[] = {{first, 2}};
+      const pid_t pid = serve_connections(c, 1, false, &port);
+      struct HttpResponse res;
+      struct HttpErrorDetail detail;
+      assert(ka_get(port, "/", "POST", &pool, &res, NULL) == HTTP_CONNECT_OK);
+      http_response_destruct(&res);
+      assert(ka_get(port, "/", "POST", &pool, &res, &detail) == HTTP_CONNECT_PROTOCOL_VIOLATION_ERR);
+      assert(detail.violation == PROTOCOL_VIOLATION_CRLFCRLF_NOT_FOUND);
+      assert(served_status(pid) == 0);
+      http_pool_destruct(&pool);
+      http_pool_init(&pool, heap_allocator);
+   }
+
+   /* Different origins don't share: two servers, two connections, both pooled. */
+   {
+      const struct Exchange x[] = {{KA_GET("/"), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", 0}};
+      const struct ServedConnection c[] = {{x, 1}};
+      unsigned port2;
+      const pid_t pid1 = serve_connections(c, 1, false, &port);
+      const pid_t pid2 = serve_connections(c, 1, false, &port2);
+      ka_get_ok(port, "/", &pool, "a");
+      ka_get_ok(port2, "/", &pool, "a");
+      assert(http_pool_idle(&pool) == 2);
+      http_pool_destruct(&pool); /* closes both */
+      assert(served_status(pid1) == 0 && served_status(pid2) == 0);
+      http_pool_init(&pool, heap_allocator);
+   }
+
+   /* TLS: the session is reused too (one handshake). The pool's allocator holds its TLS state. */
+   {
+      char uri[128];
+      static char x1[256], x2[256];
+      snprintf(x1, sizeof x1, KA_REQUEST("/a"), "localhost");
+      snprintf(x2, sizeof x2, KA_REQUEST("/b"), "localhost");
+      const struct Exchange x[] = {
+         {x1, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", 0},
+         {x2, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb", 0},
+      };
+      const struct ServedConnection c[] = {{x, 2}};
+      const pid_t pid = serve_connections(c, 1, true, &port);
+      static _Alignas(16) uint8_t memory[1 << 17];
+      for (int i = 0; i < 2; i++)
+      {
+         /* A fresh arena per request: what's pooled must not live in it. */
+         struct Arena arena = arena_construct(memory, sizeof memory);
+         snprintf(uri, sizeof uri, "https://localhost:%u/%c", port, 'a' + i);
+         struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), arena_allocator(&arena)), 1000);
+         req.io_timeout = 2000;
+         req.tls = engine;
+         req.pool = &pool;
+         struct HttpResponse res;
+         assert(http_retrieve_response(&req, arena_allocator(&arena), &res, NULL) == HTTP_CONNECT_OK);
+         assert(Bytes_writ(&res.content) == 1 && res.content.slice.data[0] == 'a' + i);
+         memset(memory, 0xdd, sizeof memory); /* trash the arena */
+      }
+      assert(http_pool_idle(&pool) == 1);
+      http_pool_destruct(&pool);
+      assert(served_status(pid) == 0);
+      http_pool_init(&pool, heap_allocator);
+   }
+
+   /* HttpClient pools by itself: a chained second request reuses the first's connection. */
+   {
+      const struct Exchange x[] = {
+         {KA_GET("/1"), "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst", 0},
+         {KA_GET("/2"), "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond", 0},
+      };
+      const struct ServedConnection c[] = {{x, 2}};
+      const pid_t pid = serve_connections(c, 1, false, &port);
+      struct HttpClient* client = http_client_create(heap_allocator);
+      char u1[64], u2[64];
+      const struct HttpRequest second = async_request(u2, sizeof u2, "http://127.0.0.1:%u/2", port);
+      const struct HttpRequest first = async_request(u1, sizeof u1, "http://127.0.0.1:%u/1", port);
+      struct Outcome o2 = {0};
+      struct Outcome o1 = {.client = client, .next = &second, .next_outcome = &o2};
+      assert(http_client_send(client, &first, record, &o1) == HTTP_CONNECT_OK);
+      while (http_client_poll(client, 1000) > 0)
+      {
+      }
+      assert(outcome_body(&o1, "first") && outcome_body(&o2, "second"));
+      http_client_destroy(client);
+      assert(served_status(pid) == 0);
+   }
+
+   http_pool_destruct(&pool);
+}
+
 static void test_tls(void)
 {
    /* The engine takes a CA file; write the test cert to one. */
@@ -1751,7 +2042,7 @@ static void test_tls(void)
    {
       unsigned port;
       const pid_t pid = serve_tls(
-         "GET /secure?x=1 HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         "GET /secure?x=1 HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
          "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret", &port);
       snprintf(uri, sizeof uri, "https://localhost:%u/secure?x=1", port);
       struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
@@ -1768,7 +2059,7 @@ static void test_tls(void)
    {
       unsigned port;
       const pid_t pid = serve_tls(
-         "GET / HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         "GET / HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
          "HTTP/1.1 200 OK\r\n\r\nuntil close_notify", &port);
       snprintf(uri, sizeof uri, "https://localhost:%u", port);
       struct HttpRequest req = http_req_construct_cstr("GET", uri, Vec_construct(sizeof(struct HttpHeader), heap_allocator), 1000);
@@ -1812,7 +2103,7 @@ static void test_tls(void)
    {
       unsigned tls_port;
       const pid_t tls_pid = serve_tls(
-         "GET /upgraded HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+         "GET /upgraded HTTP/1.1\r\nHost: localhost:%u\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n\r\n",
          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", &tls_port);
       char redirect[256];
       snprintf(redirect, sizeof redirect,
@@ -1833,6 +2124,7 @@ static void test_tls(void)
 
    test_proxies(&engine);
    test_async(&engine);
+   test_keep_alive(&engine);
    tls_mbedtls_destruct(&trusted);
 }
 

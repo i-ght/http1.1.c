@@ -7,6 +7,7 @@ non-blocking (`poll`) APIs share one engine.
 - Redirects (301/302/303/307, relative `Location`), `100 Continue`
 - Chunked transfer encoding, gzip/deflate decompression
 - HTTP, HTTPS and SOCKS5 proxies (`CONNECT` tunnels, TLS inside TLS)
+- Keep-alive: connection pools, same-origin redirect reuse, stale-connection retry
 - Timeouts, threaded DNS for the async API
 - Every allocation through a pluggable `Allocator` (heap or arena)
 - Pluggable TLS engines (`struct TlsEngine`; mbedTLS provided)
@@ -93,8 +94,18 @@ while (http_client_poll(client, -1) > 0) {}  /* or: http_client_fds + poll + htt
 http_client_destroy(client);
 ```
 
+Keep-alive across requests (an `HttpClient` has its own pool already):
+
+```c
+struct HttpPool pool;
+http_pool_init(&pool, heap_allocator);   /* max_idle 16, idle_timeout 30 s */
+req.pool = &pool;                        /* repeat requests reuse connections */
+/* ... */
+http_pool_destruct(&pool);
+```
+
 `HttpRequest` options: `auto_redirect` (default on), `max_redirects` (10),
-`auto_decompress` (on), `connect_timeout`, `io_timeout`, `tls`, and
+`auto_decompress` (on), `connect_timeout`, `io_timeout`, `tls`, `pool`, and
 `proxy` (`http://`, `https://`, `socks5://`, `socks5h://`, with optional
 `user:pass@`). Whatever a request points to (URI text, headers, proxy string,
 TLS engine) must outlive it.
@@ -119,7 +130,7 @@ suite is clean under `-fsanitize=address,undefined`, `-fsanitize=thread` and
 
 ## Limitations
 
-- One request per connection (`Connection: close`); no keep-alive or pipelining.
+- No pipelining: a connection carries one request at a time.
 - No request bodies yet (GET/HEAD-style requests).
 - No brotli/zstd; no proxy settings from the environment.
 - mbedTLS allocates internally with `malloc` unless built with `MBEDTLS_PLATFORM_MEMORY`.

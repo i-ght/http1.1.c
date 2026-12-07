@@ -108,9 +108,11 @@ struct HttpHeader
 /* Case-insensitive lookup of the first header named key. */
 struct OptionSlice http_headers_find(const struct Vec* headers /* T=HttpHeader */, const char key[]);
 
+struct HttpPool;
+
 /*
    The caller owns the request (and its headers); it must outlive the connection.
-   Host and "Connection: close" are added unless headers already has them.
+   Host and "Connection: keep-alive" are added unless headers already has them.
 */
 struct HttpRequest
 {
@@ -132,7 +134,31 @@ struct HttpRequest
        user and pass are percent-decoded. https targets are tunneled with CONNECT.
     */
     const char* proxy;
+    /*
+       Reuse connections across requests (keep-alive), default NULL. Without a
+       pool, a connection is still reused for redirects to the same origin.
+       HttpClient requests use the client's pool when this is NULL.
+    */
+    struct HttpPool* pool;
 };
+
+/*
+   Idle keep-alive connections, keyed by scheme, host, port, proxy and TLS
+   engine. Caller-owned storage. Not thread-safe; whatever the pooled
+   connections use (TLS engine) must outlive the pool.
+*/
+struct HttpPool
+{
+    struct Allocator allocator; /* pooled connections, and their TLS state, live here */
+    struct Vec idle;            /* T=struct HttpPooled*, oldest first */
+    size_t max_idle;            /* default 16; the oldest is closed beyond it */
+    int idle_timeout;           /* ms, default 30000; a server's Keep-Alive: timeout=N can lower it */
+};
+
+void http_pool_init(struct HttpPool* pool, struct Allocator allocator);
+/* Closes every idle connection. */
+void http_pool_destruct(struct HttpPool* pool);
+size_t http_pool_idle(const struct HttpPool* pool);
 
 struct HttpRequest http_req_construct(const char* method, const struct URI uri, struct Vec headers, int connect_timeout);
 /* abort if URI parse fails. uri must outlive the request (the URI points into it). */
@@ -257,6 +283,18 @@ struct HttpConnection
     struct Bytes proxy_pass;
     bool forward;            /* request goes to an HTTP(S) proxy in absolute-form */
     struct Socks5 socks;
+
+    /* keep-alive */
+    struct HttpPool* pool;   /* req->pool */
+    struct Slice key;        /* this hop's pool key (owned, exact size) */
+    struct Slice socket_key; /* key of the socket held, if any (owned) */
+    bool socket_reusable;    /* the socket held can carry another request */
+    bool reused;             /* the request went out on a reused socket */
+    bool retried;            /* a stale reused socket was already replaced once */
+    bool fresh;              /* next hop must open a new connection */
+    bool framed;             /* the body's end is known without EOF */
+    uint64_t received;       /* bytes received since the request was sent */
+    int keep_alive_ms;       /* server's Keep-Alive: timeout, 0: none */
 
     /* transport */
     struct Resolve* resolve;

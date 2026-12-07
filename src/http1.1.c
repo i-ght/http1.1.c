@@ -452,10 +452,10 @@ static bool format_request(const struct HttpConnection* connection, struct Bytes
         ok = ok && http_put_cstr(out, "Accept-Encoding: gzip, deflate\r\n");
     }
 
-    /* One request per connection for now, so the server may close after responding. */
+    /* 8.1: persistent by default in HTTP/1.1; said explicitly for HTTP/1.0 servers and proxies. */
     if (!http_headers_find(&req->headers, "Connection").some)
     {
-        ok = ok && http_put_cstr(out, "Connection: close\r\n");
+        ok = ok && http_put_cstr(out, "Connection: keep-alive\r\n");
     }
 
     return ok && http_put_cstr(out, "\r\n");
@@ -857,9 +857,282 @@ static bool is_ip_literal(const struct Slice host)
     return inet_pton(AF_INET, text, address) == 1 || inet_pton(AF_INET6, text, address) == 1;
 }
 
+/* ---- Keep-alive ---- */
+
+struct HttpPooled
+{
+    struct Socket socket;
+    struct Slice key; /* owned by the pool's allocator */
+    int64_t expires; /* monotonic ms */
+};
+
+/* Which connections are interchangeable: same scheme, host, port, proxy and TLS engine. */
+static bool pool_key(const struct HttpConnection* c, struct Bytes* key)
+{
+    char tail[64];
+    snprintf(tail, sizeof tail, ":%u\n%p\n", c->port, c->req->tls != NULL ? c->req->tls->ctx : NULL);
+    bool ok = true;
+    for (uint64_t i = 0; ok && i < c->uri.scheme.length; i++)
+    {
+        const char lower = (char)(c->uri.scheme.data[i] | 0x20);
+        ok = Bytes_write(key, (const uint8_t*)&lower, 1) == OK;
+    }
+    ok = ok && http_put_cstr(key, "://");
+    for (uint64_t i = 0; ok && i < c->host.length; i++)
+    {
+        const char ch = c->host.data[i];
+        const char lower = ch >= 'A' && ch <= 'Z' ? (char)(ch | 0x20) : ch;
+        ok = Bytes_write(key, (const uint8_t*)&lower, 1) == OK;
+    }
+    return ok && http_put_cstr(key, tail) && (c->req->proxy == NULL || http_put_cstr(key, c->req->proxy));
+}
+
+/* An idle socket that's readable has been closed by the peer (or sent junk): unusable. */
+static bool socket_idle_alive(const struct Socket* socket)
+{
+    struct pollfd pfd = {.fd = socket->fd, .events = POLLIN};
+    return socket->fd >= 0 && poll(&pfd, 1, 0) == 0;
+}
+
+static struct HttpPooled* pool_entry(const struct HttpPool* pool, const size_t i)
+{
+    return *(struct HttpPooled**)Vec_get(&pool->idle, i);
+}
+
+static void pool_remove(struct HttpPool* pool, const size_t i, const bool close)
+{
+    struct HttpPooled* entry = pool_entry(pool, i);
+    for (size_t j = i; j + 1 < Vec_count(&pool->idle); j++)
+    {
+        *(struct HttpPooled**)Vec_get(&pool->idle, j) = pool_entry(pool, j + 1);
+    }
+    Vec_pop_back(&pool->idle, NULL);
+    if (close)
+    {
+        socket_close(&entry->socket);
+    }
+    disown(pool->allocator, entry->key);
+    pool->allocator.resize(pool->allocator.ctx, entry, sizeof *entry, 0);
+}
+
+static void pool_expire(struct HttpPool* pool)
+{
+    const int64_t now = now_ms();
+    for (size_t i = 0; i < Vec_count(&pool->idle);)
+    {
+        if (pool_entry(pool, i)->expires <= now)
+        {
+            pool_remove(pool, i, true);
+        }
+        else
+        {
+            i++;
+        }
+    }
+}
+
+/* Moves an idle, still-open socket for key into *socket. */
+static bool pool_take(struct HttpPool* pool, const struct Slice key, struct Socket* socket)
+{
+    pool_expire(pool);
+    for (size_t i = Vec_count(&pool->idle); i-- > 0;) /* newest first */
+    {
+        struct HttpPooled* entry = pool_entry(pool, i);
+        if (!slice_equal(entry->key, key))
+        {
+            continue;
+        }
+        if (!socket_idle_alive(&entry->socket))
+        {
+            pool_remove(pool, i, true);
+            continue;
+        }
+        *socket = entry->socket;
+        pool_remove(pool, i, false);
+        return true;
+    }
+    return false;
+}
+
+/* Keeps *socket for later (or closes it if the pool can't); *socket is closed either way. */
+static void pool_put(struct HttpPool* pool, const struct Slice key, struct Socket* socket, const int timeout_ms)
+{
+    pool_expire(pool);
+    struct HttpPooled* entry = NULL;
+    if (pool->max_idle > 0 && timeout_ms > 0)
+    {
+        while (Vec_count(&pool->idle) >= pool->max_idle)
+        {
+            pool_remove(pool, 0, true);
+        }
+        entry = pool->allocator.resize(pool->allocator.ctx, NULL, 0, sizeof *entry);
+    }
+    if (entry != NULL)
+    {
+        entry->key = key;
+        entry->socket = *socket;
+        entry->expires = now_ms() + timeout_ms;
+        if (own(pool->allocator, &entry->key))
+        {
+            if (Vec_push_back(&pool->idle, &entry) == OK)
+            {
+                *socket = socket_from_fd(-1, socket->timeout_ms);
+                return;
+            }
+            disown(pool->allocator, entry->key);
+        }
+        pool->allocator.resize(pool->allocator.ctx, entry, sizeof *entry, 0);
+    }
+    socket_close(socket);
+}
+
+void http_pool_init(struct HttpPool* pool, const struct Allocator allocator)
+{
+    pool->allocator = allocator;
+    pool->idle = Vec_construct(sizeof(struct HttpPooled*), allocator);
+    pool->max_idle = 16;
+    pool->idle_timeout = 30000;
+}
+
+void http_pool_destruct(struct HttpPool* pool)
+{
+    while (Vec_count(&pool->idle) > 0)
+    {
+        pool_remove(pool, Vec_count(&pool->idle) - 1, true);
+    }
+    Vec_destruct(&pool->idle);
+}
+
+size_t http_pool_idle(const struct HttpPool* pool)
+{
+    return Vec_count(&pool->idle);
+}
+
+/* Done with the socket: into the pool if it can carry another request, else closed. */
+static void release_socket(struct HttpConnection* c)
+{
+    if (c->socket.fd >= 0 && c->socket_reusable && c->pool != NULL)
+    {
+        const int timeout = c->keep_alive_ms > 0 && c->keep_alive_ms < c->pool->idle_timeout
+            ? c->keep_alive_ms
+            : c->pool->idle_timeout;
+        pool_put(c->pool, c->socket_key, &c->socket, timeout);
+    }
+    socket_close(&c->socket);
+    c->socket_reusable = false;
+}
+
+/* Whether a comma-separated header value contains token (case-insensitive). */
+static bool has_token(const struct OptionSlice value, const char token[])
+{
+    if (!value.some)
+    {
+        return false;
+    }
+    struct SliceSplit split = slice_split_cstr(value.value, ",");
+    for (struct OptionSlice item; (item = slice_split_next(&split)).some;)
+    {
+        if (slice_equal_ignore_case_cstr(slice_trim(item.value), token))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Keep-Alive: timeout=N[, max=M] (seconds). 0 if absent. */
+static int keep_alive_timeout(const struct HttpResponseComponents* response)
+{
+    const struct OptionSlice header = http_headers_find(&response->headers, "Keep-Alive");
+    const struct OptionSlice at = header.some ? slice_find_ignore_case_cstr(header.value, "timeout=") : option_slice_none();
+    if (!at.some)
+    {
+        return 0;
+    }
+    const struct Slice digits = slice_drop(header.value, (uint64_t)(at.value.data - header.value.data) + 8);
+    long seconds = 0;
+    for (uint64_t i = 0; i < digits.length && http_is_digit(digits.data[i]) && seconds < 86400; i++)
+    {
+        seconds = seconds * 10 + (digits.data[i] - '0');
+    }
+    return seconds > 0 ? (int)(seconds * 1000) : -1; /* timeout=0: don't keep it */
+}
+
+/*
+8.1.2 Persistent connections
+
+   HTTP/1.1 connections persist unless either side says Connection: close;
+   HTTP/1.0 ones only with Connection: keep-alive. The body must end without
+   EOF, and nothing may have arrived past it (no pipelining here).
+*/
+static bool response_reusable(struct HttpConnection* c, const struct HttpResponseComponents* response)
+{
+    const struct HttpStatusLine* status = &response->status.value;
+    const struct OptionSlice connection = http_headers_find(&response->headers, "Connection");
+    const bool http11 = status->version_major > 1 || (status->version_major == 1 && status->version_minor >= 1);
+    if (!c->framed || c->eof || rx_data(c).length > 0 || status->code == HTTP_STATUS_SWITCHING_PROTOCOLS ||
+        has_token(http_headers_find(&c->req->headers, "Connection"), "close") ||
+        has_token(connection, "close") || (!http11 && !has_token(connection, "keep-alive")))
+    {
+        return false;
+    }
+    c->keep_alive_ms = keep_alive_timeout(response);
+    return c->keep_alive_ms >= 0;
+}
+
+static bool idempotent(const char* method)
+{
+    static const char* const methods[] = {"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"};
+    for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++)
+    {
+        if (strcmp(method, methods[i]) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+   8.1.4: a server may close an idle connection just as it's reused. If
+   nothing came back yet, an idempotent request is retried once on a new one.
+*/
+static bool retry_stale(struct HttpConnection* c)
+{
+    if (!c->reused || c->received > 0 || c->retried || !idempotent(c->method))
+    {
+        return false;
+    }
+    c->retried = true;
+    c->fresh = true;
+    c->socket_reusable = false;
+    socket_close(&c->socket);
+    /* Drop the response pushed for the request that never got an answer. */
+    struct HttpResponseComponents* last = Vec_count(&c->responses) > 0 ? last_response(c) : NULL;
+    if (last != NULL && !last->status.some)
+    {
+        struct HttpResponseComponents dropped;
+        Vec_pop_back(&c->responses, &dropped);
+        components_destruct(c->allocator, &dropped);
+    }
+    c->state = HTTP_STATE_START;
+    c->progress = true;
+    return true;
+}
+
 static enum Step begin_request(struct HttpConnection* c)
 {
     c->tx.writ = c->tx_pos = 0;
+    c->received = 0;
+    c->socket_reusable = false;
+    c->keep_alive_ms = 0;
+    disown(c->allocator, c->socket_key);
+    c->socket_key = c->key;
+    if (!own(c->allocator, &c->socket_key))
+    {
+        c->socket_key = slice_construct("", 0);
+        return http_fail(c, HTTP_CONNECT_ALLOC_ERR);
+    }
     if (!format_request(c, &c->tx))
     {
         return http_fail(c, HTTP_CONNECT_ALLOC_ERR);
@@ -875,7 +1148,9 @@ static enum Step begin_tls(struct HttpConnection* c, const struct Slice host, co
     {
         return http_fail(c, HTTP_CONNECT_TLS_ERR); /* plaintext where the handshake should be */
     }
-    const enum SocketError err = socket_tls_begin(&c->socket, c->req->tls, host, c->allocator);
+    /* A pooled socket outlives this request, so its TLS state comes from the pool's allocator. */
+    const struct Allocator allocator = c->pool != NULL ? c->pool->allocator : c->allocator;
+    const enum SocketError err = socket_tls_begin(&c->socket, c->req->tls, host, allocator);
     if (err != SOCKET_OK)
     {
         return fail_io(c, err);
@@ -969,12 +1244,11 @@ static enum Step connected(struct HttpConnection* c)
 static enum Step step_start(struct HttpConnection* c)
 {
     const struct HttpRequest* req = c->req;
-    socket_close(&c->socket);
-    c->socket = socket_from_fd(-1, req->io_timeout);
     c->tx.writ = c->tx_pos = 0;
     c->rx.writ = c->rx_pos = c->rx_scan = 0;
     c->eof = false;
     c->forward = false;
+    c->reused = false;
 
     const bool https = is_https(&c->uri);
     if ((!https && !slice_equal_ignore_case_cstr(c->uri.scheme, "http")) || !c->uri.authority.some)
@@ -1012,6 +1286,45 @@ static enum Step step_start(struct HttpConnection* c)
         hop = c->proxy_host;
         hop_port = proxy_port(c);
     }
+
+    /* Keep-alive: the socket from the last response (a redirect), or one from the pool. */
+    /* Built in tx (empty until the request is formatted), kept as an exact-size copy. */
+    disown(c->allocator, c->key);
+    c->key = slice_construct("", 0);
+    const bool keyed = pool_key(c, &c->tx);
+    struct Slice key = bytes_slice(&c->tx);
+    if (!keyed || !own(c->allocator, &key))
+    {
+        return http_fail(c, HTTP_CONNECT_ALLOC_ERR);
+    }
+    c->key = key;
+    c->tx.writ = 0;
+    const bool fresh = c->fresh;
+    c->fresh = false;
+    if (c->socket.fd >= 0)
+    {
+        if (!fresh && c->socket_reusable && slice_equal(c->socket_key, c->key) &&
+            socket_idle_alive(&c->socket))
+        {
+            c->reused = true;
+        }
+        else
+        {
+            release_socket(c);
+        }
+    }
+    if (!c->reused && !fresh && c->pool != NULL && pool_take(c->pool, c->key, &c->socket))
+    {
+        c->reused = true;
+    }
+    if (c->reused)
+    {
+        /* The tunnel or TLS is already up; only absolute-form needs recomputing. */
+        c->forward = (c->proxy_kind == HTTP_PROXY_HTTP || c->proxy_kind == HTTP_PROXY_HTTPS) && !https;
+        c->progress = true;
+        return begin_request(c);
+    }
+    c->socket = socket_from_fd(-1, req->io_timeout);
 
     if ((c->resolve = resolve_start(hop, hop_port)) == NULL)
     {
@@ -1200,6 +1513,7 @@ static enum Step finish_response(struct HttpConnection* c);
 static enum Step begin_body(struct HttpConnection* c, const struct HttpResponseComponents* response)
 {
     const int code = response->status.value.code;
+    c->framed = true;
     if (strcmp(c->method, "HEAD") == 0 || code / 100 == 1 || code == 204 || code == 304)
     {
         return finish_response(c);
@@ -1218,6 +1532,7 @@ static enum Step begin_body(struct HttpConnection* c, const struct HttpResponseC
     const struct OptionSlice length = http_headers_find(&response->headers, "Content-Length");
     if (!length.some)
     {
+        c->framed = false; /* ends at EOF: the connection can't be reused */
         c->state = HTTP_STATE_BODY_CLOSE;
         return STEP_CONTINUE;
     }
@@ -1387,6 +1702,11 @@ static enum Step step_trailer(struct HttpConnection* c)
 static enum Step finish_response(struct HttpConnection* c)
 {
     c->progress = true;
+    c->socket_reusable = response_reusable(c, last_response(c));
+    if (!c->socket_reusable)
+    {
+        socket_close(&c->socket);
+    }
     enum HttpConnectionError err;
     if (c->req->auto_decompress && (err = decode_content(c, last_response(c))) != HTTP_CONNECT_OK)
     {
@@ -1405,6 +1725,7 @@ static enum Step finish_response(struct HttpConnection* c)
             return STEP_CONTINUE;
         }
     }
+    release_socket(c);
     c->state = HTTP_STATE_DONE;
     return STEP_FINISHED;
 }
@@ -1474,6 +1795,9 @@ struct HttpConnection http_connection_construct(const struct HttpRequest* req, s
         .deadline = -1,
         .progress = true,
         .trailers = Bytes_construct(allocator),
+        .pool = req->pool,
+        .key = {"", 0},
+        .socket_key = {"", 0},
         .responses = Vec_construct(sizeof(struct HttpResponseComponents), allocator),
         .violation = PROTOCOL_VIOLATION_NONE,
         .status_line_error = PARSE_STATUS_LINE_OK};
@@ -1502,6 +1826,8 @@ void http_connection_destruct(struct HttpConnection* c)
     Bytes_destruct(&c->tx);
     Bytes_destruct(&c->rx);
     Bytes_destruct(&c->trailers);
+    disown(c->allocator, c->key);
+    disown(c->allocator, c->socket_key);
 }
 
 enum HttpConnectionError http_connection_perform(struct HttpConnection* c, bool* done)
@@ -1522,6 +1848,10 @@ enum HttpConnectionError http_connection_perform(struct HttpConnection* c, bool*
             }
             if (err != SOCKET_OK)
             {
+                if (retry_stale(c))
+                {
+                    continue;
+                }
                 fail_io(c, err);
                 break;
             }
@@ -1547,7 +1877,13 @@ enum HttpConnectionError http_connection_perform(struct HttpConnection* c, bool*
         {
             continue;
         }
+        const size_t before = Bytes_writ(&c->rx);
         const enum SocketError err = socket_try_recv(&c->socket, &c->rx);
+        if (err != SOCKET_OK && err != SOCKET_WOULD_BLOCK && retry_stale(c))
+        {
+            continue;
+        }
+        c->received += Bytes_writ(&c->rx) - before;
         if (err == SOCKET_OK || err == SOCKET_ERR_CLOSED)
         {
             c->eof = err == SOCKET_ERR_CLOSED;
@@ -1681,6 +2017,7 @@ struct ClientRequest
 struct HttpClient
 {
     struct Allocator allocator;
+    struct HttpPool pool; /* for requests without their own */
     struct Vec requests; /* T=struct ClientRequest* */
     struct pollfd* fds;
     size_t fds_capacity;
@@ -1700,6 +2037,7 @@ struct HttpClient* http_client_create(const struct Allocator allocator)
         client->requests = Vec_construct(sizeof(struct ClientRequest*), allocator);
         client->fds = NULL;
         client->fds_capacity = 0;
+        http_pool_init(&client->pool, allocator);
     }
     return client;
 }
@@ -1731,6 +2069,7 @@ void http_client_destroy(struct HttpClient* client)
         client_finish(client, r, HTTP_CONNECT_CANCELLED);
     }
     Vec_destruct(&client->requests);
+    http_pool_destruct(&client->pool);
     const struct Allocator a = client->allocator;
     if (client->fds != NULL)
     {
@@ -1751,6 +2090,10 @@ enum HttpConnectionError http_client_send(
         return HTTP_CONNECT_ALLOC_ERR;
     }
     r->req = *req;
+    if (r->req.pool == NULL)
+    {
+        r->req.pool = &client->pool;
+    }
     r->connection = http_connection_construct(&r->req, client->allocator);
     r->callback = callback;
     r->user_data = user_data;
