@@ -8,7 +8,7 @@
             "name": "(gdb) Launch",
             "type": "cppdbg",
             "request": "launch",
-            "program": "${workspaceFolder}/http1.1",
+            "program": "${workspaceFolder}/bin/http1.1",
             "args": [],
             "stopAtEntry": false,
             "cwd": "${fileDirname}",

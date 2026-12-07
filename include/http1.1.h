@@ -28,8 +28,9 @@ struct StatusLine
 
 enum ParseStatusLineError
 {
-    /* If HTTP Server returns invalid code (out of range or not a number)*/
-    PARSE_STATUS_LINE_INVALID_CODE
+    OK,
+    /* If HTTP Server returns invalid code (out of range or not a number) */
+    PARSE_STATUS_LINE_ERR_INVALID_CODE
 };
 
 #endif

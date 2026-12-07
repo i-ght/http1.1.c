@@ -18,29 +18,7 @@ struct Slice uris[] = {
    slice_construct0("telnet://192.0.2.16:80/"),
     slice_construct0("urn:oasis:names:specification:docbook:dtd:xml:4.1.2")
 };
-   
+   /* TODO: TEST URI CODE */
    return 0;
 }
 
-/* TODO:
-structure files:
-tests in code.c. code.c in tests folder
-.c files n src folder
-.h files include folder
-
-
-Create Tests for bytes, vec
-
-finish URI RFC impl
-return URI struct instead of components. (components is internal)
-finish test code for URI
-
-VEC BYTES: No realloc? Arena plugin?
-
-ignore auto redirect for now
-ignore chunked transfer encoding now
-
-for now, lets not focus on anything too complicated and just focus on getting a GET request down.
-
-TLS Plugin
-*/
